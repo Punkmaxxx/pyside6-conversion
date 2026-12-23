@@ -21,6 +21,7 @@ import unittest
 import zipfile
 from pathlib import Path
 from unittest.mock import patch
+from xml.sax.saxutils import escape as xml_escape
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -30,7 +31,7 @@ for _p in (str(APP_DIR), str(REPO_ROOT)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from PySide6.QtWidgets import QApplication  # noqa: E402
+from PySide6.QtWidgets import QApplication, QFileDialog, QPushButton  # noqa: E402
 
 from suiteqt.theme import apply_theme  # noqa: E402
 
@@ -206,6 +207,77 @@ def build_dirty_items_file(path: str) -> None:
     rows = [r for r in rows if r["code"]]
     ql.fmt.write_table_file(path, ql.fmt.ITEM_COLUMNS, rows,
                             preamble=ql.fmt.item_preamble())
+
+
+def write_xlsx_workbook(path: str, rows: list[list], sheet_name: str = "Items") -> None:
+    """Write a minimal valid CoPOS-style .xlsx workbook with stdlib only.
+
+    Uses ``zipfile`` + inline-string XML cells (no openpyxl).  Rows are a list
+    of cell lists; the sheet has an explicit workbook relationship so the
+    upstream ``copos_xlsx`` reader sees the real ``sheet_name``.
+    """
+    def col_letter(index: int) -> str:
+        out = ""
+        index += 1
+        while index:
+            index, rem = divmod(index - 1, 26)
+            out = chr(65 + rem) + out
+        return out
+
+    xml_rows: list[str] = []
+    for r_idx, row in enumerate(rows, 1):
+        cells: list[str] = []
+        for c_idx, value in enumerate(row):
+            if value is None or str(value) == "":
+                continue
+            cells.append(
+                f'<c r="{col_letter(c_idx)}{r_idx}" t="inlineStr"><is><t>'
+                f'{xml_escape(str(value))}</t></is></c>')
+        xml_rows.append(f'<row r="{r_idx}">' + "".join(cells) + "</row>")
+    sheet = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f'<sheetData>{"".join(xml_rows)}</sheetData></worksheet>'
+    )
+    workbook = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        f'<sheets><sheet name="{xml_escape(sheet_name)}" sheetId="1" r:id="rId1"/>'
+        '</sheets></workbook>'
+    )
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+        'Target="worksheets/sheet1.xml"/></Relationships>'
+    )
+    content_types = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" '
+        'ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/xl/workbook.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+        '<Override PartName="/xl/worksheets/sheet1.xml" '
+        'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+        '</Types>'
+    )
+    root_rels = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" '
+        'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" '
+        'Target="xl/workbook.xml"/></Relationships>'
+    )
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", content_types)
+        archive.writestr("_rels/.rels", root_rels)
+        archive.writestr("xl/workbook.xml", workbook)
+        archive.writestr("xl/_rels/workbook.xml.rels", rels)
+        archive.writestr("xl/worksheets/sheet1.xml", sheet)
 
 
 def make_copos_items_db(path: str, rows: list[dict]) -> None:
@@ -1164,6 +1236,144 @@ class ImportTabTests(BridgeFixture):
         self.assertIsNone(itab._apply_clicked())
         self.assertTrue(any(c[0] == "info" and c[1] == "CoPOS Bridge" for c in self.calls))
 
+    def test_import_xlsx_workbook_preview_apply_parity(self):
+        xlsx = os.path.join(self.tmp, "XLSXIMPORT.xlsx")
+        new_code = ql.nz.make_gtin("999000301")
+        cols = ["UPC/PLU", "Description", "Vendor Code", "Brand Code",
+                "Item Category Code", "Pack Size", "Unit Cost", "Unit SRP",
+                "Inventory QOH", "Active (Y/N)"]
+        rows = [
+            ["Source....: Item Database (4.1)"],
+            cols,
+            [A_CODE, "Coca-Cola 12 Pack Cans 12 oz", "XLSV", "KOCO", "", "12 oz",
+             "5.00", "8.49", "9", "Y"],
+            [new_code, "Test XLSX Widget", "NEWV", "XB", "GROC", "6 oz",
+             "2.50", "4.99", "7", "Y"],
+        ]
+        write_xlsx_workbook(xlsx, rows, sheet_name="Items")
+        parsed_items, meta = ql.tr.parse_copos_items_xlsx_file(xlsx)
+        self.assertEqual(len(parsed_items), 2)
+        self.assertEqual(meta["sheet"], "Items")
+        self.assertTrue(any("Item Database" in p for p in meta["preamble"]))
+        self.assertEqual(meta["rows_seen"], 2)
+        self.assertEqual(parsed_items[1]["canonical_key"], ql.nz.canonical_code(new_code))
+        self.assertEqual(parsed_items[1]["qty_on_hand"], 7.0)
+
+        app = self.new_app()
+        itab = app.import_tab
+        self.assertEqual(itab.add_import_files([xlsx]), 1)
+        self.assertIn("XLSXIMPORT.xlsx  —  items", itab.file_list.item(0).text())
+        before = {name: sha256(os.path.join(self.bdir, name))
+                  for name in ("chips.db", "dairy.db")}
+        # Upstream detect_kind reads the binary workbook as text -> "unknown";
+        # simulate that so the .xlsx forced-item path is always exercised.
+        with patch.object(ql.fmt, "detect_kind", return_value="unknown"):
+            plan = app.preview_import()
+        self.assertIsNotNone(plan)
+        self.assertIn("CoPOS XLSX parsed=2 sheet=Items", self.log_text())
+        counts = plan["counts"]
+        self.assertEqual(
+            (counts["matched"], counts["new"], counts["conflicts"],
+             counts["duplicate_copos"]), (1, 1, 2, 0))
+        entries = {e["item_code"]: e for e in plan["entries"]}
+        self.assertEqual(len(plan["entries"]), 2)
+        matched = entries[A_CODE]
+        self.assertEqual(matched["status"], "matched")
+        self.assertEqual(matched["fill"], {"brand": "KOCO", "vendor": "XLSV"})
+        self.assertEqual({c["field"] for c in matched["conflicts"]}, {"price", "cost"})
+        new_entry = entries[new_code]
+        self.assertEqual(new_entry["status"], "new")
+        self.assertEqual(new_entry["fill"]["title"], "Test XLSX Widget")
+        self.assertEqual(new_entry["fill"]["category"], "Grocery")
+        self.assertEqual(new_entry["fill"]["lowest_price"], 4.99)
+        self.assertEqual(new_entry["fill"]["quantity_on_hand"], 7.0)
+        # preview did not write local DBs or backups
+        after_preview = {name: sha256(os.path.join(self.bdir, name))
+                         for name in ("chips.db", "dairy.db")}
+        self.assertEqual(before, after_preview)
+        self.assertFalse(os.path.exists(os.path.join(self.bdir, "backups")))
+        # direct upstream plan parity on a fresh staging store
+        direct_store = ql.BridgeStore(os.path.join(self.tmp, "xlsx-direct.db"))
+        try:
+            direct_store.upsert_items(parsed_items, source_file="XLSXIMPORT.xlsx")
+            catalog = ql.tr.load_local_catalog(self.bdir)
+            mapping = ql.tr.MappingConfig(self.mapping_path)
+            direct_plan = ql.tr.build_import_plan(parsed_items, catalog, mapping, {})
+        finally:
+            direct_store.close()
+        self.assertEqual(direct_plan["counts"], plan["counts"])
+        self.assertEqual([e["status"] for e in direct_plan["entries"]],
+                         [e["status"] for e in plan["entries"]])
+        self.assertEqual([e.get("fill") for e in direct_plan["entries"]],
+                         [e.get("fill") for e in plan["entries"]])
+        # apply defaults: fill brand/vendor on A, keep price/cost/qty, skip new
+        res = app.apply_import()
+        self.assertNotIn("error", res)
+        self.assertEqual((res["added"], res["updated"], res["skipped"]), (0, 1, 1))
+        conn = sqlite3.connect(os.path.join(self.bdir, "chips.db"))
+        conn.row_factory = sqlite3.Row
+        a_row = dict(conn.execute("SELECT * FROM products WHERE upc=?", (A_CODE,)).fetchone())
+        self.assertIsNone(conn.execute("SELECT * FROM products WHERE upc=?",
+                                       (new_code,)).fetchone())
+        conn.close()
+        self.assertEqual((a_row["brand"], a_row["vendor"]), ("KOCO", "XLSV"))
+        self.assertAlmostEqual(a_row["srp"], 7.99)
+        self.assertAlmostEqual(a_row["cost"], 5.35)
+        self.assertEqual(a_row["quantity_on_hand"], 24)
+        # second pass: overwrite/qty/new + confirmation creates the XLSX item
+        itab.overwrite_var.set(True)
+        itab.overwrite_qty_var.set(True)
+        itab.apply_new_var.set(True)
+        itab.target_combo.setCurrentIndex(itab.target_combo.findText("Chips"))
+        with patch.object(ql.fmt, "detect_kind", return_value="unknown"):
+            plan2 = app.preview_import()
+        self.assertIsNotNone(plan2)
+        self.assertEqual((plan2["counts"]["matched"], plan2["counts"]["new"]), (1, 1))
+        app.yes_answer = True
+        res2 = itab._apply_clicked()
+        self.assertNotIn("error", res2)
+        self.assertEqual((res2["added"], res2["updated"]), (1, 1))
+        confirms = [c for c in self.calls if c[0] == "yesno" and "new items" in c[1]]
+        self.assertTrue(confirms)
+        self.assertIn("write 1 new items", confirms[-1][2])
+        conn = sqlite3.connect(os.path.join(self.bdir, "chips.db"))
+        conn.row_factory = sqlite3.Row
+        a_row = dict(conn.execute("SELECT * FROM products WHERE upc=?", (A_CODE,)).fetchone())
+        n_row = dict(conn.execute("SELECT * FROM products WHERE upc=?",
+                                  (new_code,)).fetchone())
+        conn.close()
+        self.assertAlmostEqual(a_row["srp"], 8.49)
+        self.assertAlmostEqual(a_row["cost"], 5.00)
+        self.assertEqual(a_row["quantity_on_hand"], 9)
+        self.assertEqual(n_row["title"], "Test XLSX Widget")
+        self.assertEqual(n_row["category"], "Grocery")
+        self.assertAlmostEqual(n_row["srp"], 4.99)
+        self.assertAlmostEqual(n_row["cost"], 2.50)
+        self.assertEqual(n_row["quantity_on_hand"], 7)
+
+    def test_import_xlsx_malformed_workbook_logs_error(self):
+        broken = os.path.join(self.tmp, "BROKEN.xlsx")
+        Path(broken).write_text("not a zip workbook", encoding="utf-8")
+        app = self.new_app()
+        itab = app.import_tab
+        self.assertEqual(itab.add_import_files([broken]), 1)
+        self.assertIn("BROKEN.xlsx  —  items", itab.file_list.item(0).text())
+        plan = app.preview_import()
+        self.assertIsNotNone(plan)
+        self.assertEqual(plan["entries"], [])
+        self.assertIn("ERROR importing BROKEN.xlsx", self.log_text())
+        self.assertFalse(os.path.exists(os.path.join(self.bdir, "backups")))
+        # a healthy workbook staged afterwards still previews normally
+        healthy = os.path.join(self.tmp, "HEALTHY.xlsx")
+        write_xlsx_workbook(healthy, [
+            ["UPC/PLU", "Description", "Unit SRP", "Inventory QOH", "Active (Y/N)"],
+            [ql.nz.make_gtin("999000302"), "Test XLSX Healthy", "3.99", "2", "Y"],
+        ])
+        self.assertEqual(itab.add_import_files([healthy]), 1)
+        plan2 = app.preview_import()
+        self.assertEqual(plan2["counts"]["new"], 1)
+        self.assertEqual(len(plan2["entries"]), 1)
+
 
 # ---------------------------------------------------------------------------
 # Amend CoPOS DB tab + backups
@@ -1514,6 +1724,180 @@ class BackupsTests(BridgeFixture):
         self.assertTrue(any(c[0] == "yesno" and "Restore CoPOS import backup" in c[1]
                             for c in self.calls))
         dialog.close()
+
+
+class TkParityFeatureMapTests(BridgeFixture):
+    """Feature-map tests cross-checked against upstream ``copos-bridge/bridge_app.py``."""
+
+    def test_tab_buttons_match_upstream(self):
+        app = self.new_app()
+
+        def texts(widget):
+            return [b.text() for b in widget.findChildren(QPushButton)]
+
+        export = texts(app.export_tab)
+        for label in ("DB file…", "Folder…", "Sim DB", "Reload", "Browse…",
+                      "Auto-map new", "Reset auto codes", "Edit selected mapping…",
+                      "Preview conversion", "Generate CoPOS files…", "Save ZIP…",
+                      "Add files to import"):
+            self.assertIn(label, export)
+        imp = texts(app.import_tab)
+        for label in ("Folder…", "DB file…", "Barcode DBs", "Reload", "Add files…",
+                      "Remove selected", "Clear", "Preview import", "Apply import",
+                      "Vendors only", "Costs only", "Prices only", "All fields",
+                      "Compare counts", "Apply counts"):
+            self.assertIn(label, imp)
+        amend = texts(app.amend_tab)
+        for label in ("DB file…", "Sim DB", "Backups…", "Choose file…",
+                      "Preview amendment", "Apply amendment to CoPOS DB"):
+            self.assertIn(label, amend)
+        self.assertIn("Backups…", texts(app))
+
+    def test_mapping_double_click_opens_dialog(self):
+        app = self.new_app()
+        tab = app.export_tab
+        idx = tab.map_model.index_of_key("Beverages")
+        self.assertGreaterEqual(idx, 0)
+        tab.map_view.selectRow(idx)
+        tab.map_view.doubleClicked.emit(tab.map_model.index(idx, 0))
+        QT.processEvents()
+        dialog = tab.mapping_dialog
+        self.assertIsNotNone(dialog)
+        self.assertIsInstance(dialog, MappingDialog)
+        self.assertEqual(dialog.category, "Beverages")
+        self.assertEqual(dialog.code_edit.text(), "BEV")
+        self.assertEqual(dialog.department_edit.text(), "1")
+        dialog.reject()
+        # double-click with no selected row only logs the upstream hint
+        tab.map_view.clearSelection()
+        tab.map_view.setCurrentIndex(tab.map_model.index(-1, -1))
+        before = len(self.log_text())
+        tab.map_view.doubleClicked.emit(tab.map_model.index(0, 0))
+        self.assertIn("Select a category row", self.log_text()[before:])
+
+    def test_browse_buttons_and_shortcuts(self):
+        app = self.new_app()
+        tab = app.export_tab
+        other_dir = os.path.join(self.tmp, "other-databases")
+        shutil.copytree(self.bdir, other_dir)
+        with patch.object(QFileDialog, "getExistingDirectory", return_value=other_dir):
+            tab._browse_barcode_dir()
+        self.assertEqual(app.barcode_dir, other_dir)
+        self.assertEqual(tab.barcode_edit.text(), other_dir)
+        self.assertEqual(app.import_tab.barcode_edit.text(), other_dir)
+        db_file = os.path.join(self.bdir, "chips.db")
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(db_file, "")):
+            tab._browse_database_file()
+        self.assertEqual(app.barcode_dir, db_file)
+        self.assertEqual(tab.barcode_edit.text(), db_file)
+        other_mapping = os.path.join(self.tmp, "other-mapping.json")
+        shutil.copyfile(self.mapping_path, other_mapping)
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(other_mapping, "")):
+            tab._browse_mapping_file()
+        self.assertEqual(app.mapping_path, other_mapping)
+        self.assertEqual(app.mapping.path, other_mapping)
+        self.assertEqual(tab.mapping_edit.text(), other_mapping)
+        with patch.object(ql, "sim_db_path", return_value=db_file):
+            tab._use_sim_db()
+        self.assertEqual(app.barcode_dir, db_file)
+        with patch.object(ql, "default_barcode_databases_dir", return_value=self.bdir):
+            tab._use_barcode_folder()
+        self.assertEqual(app.barcode_dir, self.bdir)
+        self.assertEqual(tab.barcode_edit.text(), self.bdir)
+        # output folder browse + ZIP save dialog path
+        out_dir = os.path.join(self.tmp, "browsed-out")
+        os.makedirs(out_dir, exist_ok=True)
+        with patch.object(QFileDialog, "getExistingDirectory", return_value=out_dir):
+            tab._browse_out_dir()
+        self.assertEqual(tab.out_edit.text(), out_dir)
+        manifest = tab.generate_export(out_dir, prefix="777")
+        self.assertNotIn("error", manifest)
+        zip_target = os.path.join(self.tmp, "browsed-export.zip")
+        with patch.object(QFileDialog, "getSaveFileName", return_value=(zip_target, "")):
+            tab._save_zip_clicked()
+        self.assertTrue(os.path.isfile(zip_target))
+        with zipfile.ZipFile(zip_target) as archive:
+            self.assertIn("ITEMS777.TXT", archive.namelist())
+        # import tab source pickers + Add files
+        itab = app.import_tab
+        import_dir = os.path.join(self.tmp, "import-databases")
+        shutil.copytree(self.bdir, import_dir)
+        with patch.object(QFileDialog, "getExistingDirectory", return_value=import_dir):
+            itab._browse_barcode_dir()
+        self.assertEqual(app.barcode_dir, import_dir)
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(db_file, "")):
+            itab._browse_database_file()
+        self.assertEqual(app.barcode_dir, db_file)
+        items_file = self.write_dirty_items()
+        with patch.object(QFileDialog, "getOpenFileNames",
+                          return_value=([items_file], "")):
+            itab._add_files_clicked()
+        self.assertEqual(itab.import_files, [os.path.abspath(items_file)])
+        with patch.object(ql, "default_barcode_databases_dir", return_value=self.bdir):
+            itab._use_barcode_folder()
+        self.assertEqual(app.barcode_dir, self.bdir)
+
+    def test_amend_pickers_and_sim_db_shortcut(self):
+        app = self.new_app()
+        atab = app.amend_tab
+        target = self.make_amend_target()
+        other_db = os.path.join(self.tmp, "other-copos.db")
+        shutil.copyfile(target, other_db)
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(other_db, "")):
+            atab._choose_amend_target()
+        self.assertEqual(atab.db_edit.text(), other_db)
+        # missing simulator DB -> logged, current target unchanged
+        missing = os.path.join(self.tmp, "missing-sim.db")
+        before = len(self.log_text())
+        with patch.object(ql, "sim_db_path", return_value=missing):
+            atab._use_sim_db_amend()
+        self.assertEqual(atab.db_edit.text(), other_db)
+        self.assertIn("Simulator database not found", self.log_text()[before:])
+        with patch.object(ql, "sim_db_path", return_value=other_db):
+            atab._use_sim_db_amend()
+        self.assertEqual(atab.db_edit.text(), other_db)
+        pricing = self.write_pricing_file()
+        with patch.object(QFileDialog, "getOpenFileName", return_value=(pricing, "")):
+            atab._choose_amend_file()
+        self.assertEqual(atab.file_edit.text(), pricing)
+        self.assertIn("IPTMP price file", atab.file_info_label.text())
+        # cancelling the file dialog keeps the current selection
+        with patch.object(QFileDialog, "getOpenFileName", return_value=("", "")):
+            atab._choose_amend_file()
+        self.assertEqual(atab.file_edit.text(), pricing)
+
+    def test_copos_db_source_disables_target_combo(self):
+        app = self.new_app()
+        sim_db = os.path.join(self.tmp, "copos-sim.db")
+        make_copos_items_db(sim_db, [
+            {"code": ql.nz.make_gtin("999000401"), "description": "Test Sim Item",
+             "unit_srp": 2.99, "unit_cost": 1.00, "qty_on_hand": 4, "active": "Y"},
+        ])
+        app.set_barcode_dir(sim_db)
+        itab = app.import_tab
+        self.assertFalse(itab.target_combo.isEnabled())
+        self.assertEqual(itab.target_combo.count(), 1)
+        self.assertEqual(itab.target_combo.currentText(), "copos-sim")
+        self.assertIn("CoPOS database", app.export_tab.export_status.text())
+        # switching back to a barcode-inventory folder re-enables the dropdown
+        app.set_barcode_dir(self.bdir)
+        self.assertTrue(itab.target_combo.isEnabled())
+        targets = [itab.target_combo.itemText(i) for i in range(itab.target_combo.count())]
+        self.assertEqual(targets[:2], ["Chips", "Dairy"])
+        self.assertIn("copos-import", targets)
+
+    def test_cli_accepts_upstream_flag_aliases(self):
+        parser = app_module.build_parser()
+        mapping = os.path.join(self.tmp, "m.json")
+        store = os.path.join(self.tmp, "s.db")
+        args = parser.parse_args(["--barcode-dir", self.bdir, "--mapping", mapping,
+                                  "--store", store])
+        self.assertEqual(args.barcode_dir, self.bdir)
+        self.assertEqual(args.mapping_path, mapping)
+        self.assertEqual(args.store_path, store)
+        resolved = app_module.resolve_paths(args)
+        self.assertEqual(resolved["mapping_path"], mapping)
+        self.assertEqual(resolved["store_path"], store)
 
 
 # ---------------------------------------------------------------------------

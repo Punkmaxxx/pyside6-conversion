@@ -383,29 +383,37 @@ class ImportTab(QWidget):
         try:
             collected_items: list[dict] = []
             for path in self.import_files:
-                kind = ql.fmt.detect_kind(path)
                 base = os.path.basename(path)
-                if kind == "items":
-                    if path.lower().endswith((".xlsx", ".xlsm")):
-                        items, meta = ql.tr.parse_copos_items_xlsx_file(path)
-                        app.log(f"{base}: CoPOS XLSX parsed={len(items)} "
-                                f"sheet={meta.get('sheet', '')}")
+                low = path.lower()
+                # XLSX workbooks are CoPOS 4.1 Item Database exports.  The
+                # upstream add_import_files labels them "items", while
+                # copos_formats.detect_kind reads text and classifies a binary
+                # .xlsx as "unknown"; force the item kind here (parity fix).
+                kind = "items" if low.endswith((".xlsx", ".xlsm")) else ql.fmt.detect_kind(path)
+                try:
+                    if kind == "items":
+                        if low.endswith((".xlsx", ".xlsm")):
+                            items, meta = ql.tr.parse_copos_items_xlsx_file(path)
+                            app.log(f"{base}: CoPOS XLSX parsed={len(items)} "
+                                    f"sheet={meta.get('sheet', '')}")
+                        else:
+                            items = ql.tr.parse_copos_items_file(path)
+                        collected_items.extend(items)
+                        res = store.upsert_items(items, source_file=base)
+                        app.log(f"{base}: items parsed={len(items)} added={res['added']} "
+                                f"updated={res['updated']}")
                     else:
-                        items = ql.tr.parse_copos_items_file(path)
-                    collected_items.extend(items)
-                    res = store.upsert_items(items, source_file=base)
-                    app.log(f"{base}: items parsed={len(items)} added={res['added']} "
-                            f"updated={res['updated']}")
-                else:
-                    res = ql.tr.import_any_file(path, kind, store)
-                    if res.get("error"):
-                        app.log(f"{base}: {res['error']}")
-                    else:
-                        bits = ", ".join(
-                            f"{k}={v}" for k, v in res.items()
-                            if k in ("parsed", "added", "updated", "rows", "headers",
-                                     "lines", "parsed_transactions", "count_month"))
-                        app.log(f"{base}: {kind} imported ({bits})")
+                        res = ql.tr.import_any_file(path, kind, store)
+                        if res.get("error"):
+                            app.log(f"{base}: {res['error']}")
+                        else:
+                            bits = ", ".join(
+                                f"{k}={v}" for k, v in res.items()
+                                if k in ("parsed", "added", "updated", "rows", "headers",
+                                         "lines", "parsed_transactions", "count_month"))
+                            app.log(f"{base}: {kind} imported ({bits})")
+                except Exception as exc:  # noqa: BLE001 - shown in the activity log
+                    app.log(f"ERROR importing {base}: {exc}")
             if not collected_items and store.items():
                 collected_items = [ql.stored_row_to_item(r) for r in store.items()]
                 app.log(f"No item file selected; previewing {len(collected_items)} staged "

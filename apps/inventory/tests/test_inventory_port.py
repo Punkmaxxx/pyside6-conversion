@@ -12,6 +12,7 @@ import os
 import sqlite3
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -27,7 +28,7 @@ for _p in (str(APP_DIR), str(REPO)):
 
 from PySide6.QtCore import Qt  # noqa: E402
 from PySide6.QtGui import QColor  # noqa: E402
-from PySide6.QtWidgets import QApplication, QDialog  # noqa: E402
+from PySide6.QtWidgets import QApplication, QDialog, QLineEdit  # noqa: E402
 
 from suiteqt.theme import apply_theme  # noqa: E402
 
@@ -38,6 +39,8 @@ from app import (  # noqa: E402
     ensure_demo_databases,
 )
 from bridge import dq, idb  # noqa: E402
+from bridge import workflow_client as wf_client  # noqa: E402
+from cloud_ui import LiveConflictDialog, LiveInventoryDB, SyncDataDialog  # noqa: E402
 from dialogs import (  # noqa: E402
     AuditAnomaliesDialog,
     DataQualityDialog,
@@ -75,6 +78,226 @@ UPC_F = "000000000062"
 UPC_BAD = "000000000018"  # check digit mismatch
 
 
+class FakeWorkflowClient:
+    """Minimal WorkflowClient double: no network, identity dict injected."""
+
+    def __init__(self, identity=None, signed_in=True, last_error=""):
+        self.identity = identity
+        self.signed_in = bool(signed_in)
+        self.last_error = last_error
+        self.logout_calls = 0
+
+    def logout(self):
+        self.logout_calls += 1
+        self.identity = None
+        self.signed_in = False
+
+
+class FakeWorkflowWindow:
+    """Double returned by patched suiteqt.workflow_ui.open_workflow_window."""
+
+    def __init__(self):
+        self.visible = True
+        self.refreshed = 0
+        self.raised = 0
+        self.activated = 0
+        self.closed = False
+
+    def isVisible(self):  # noqa: N802
+        return self.visible
+
+    def refresh_all(self):
+        self.refreshed += 1
+
+    def raise_(self):
+        self.raised += 1
+
+    def activateWindow(self):  # noqa: N802
+        self.activated += 1
+
+    def close(self):
+        self.visible = False
+        self.closed = True
+
+
+def wf_identity(role="admin", username=None, display_name=None, permissions=None,
+                restricted=False, aisles=None, signed_in=True):
+    ident = {
+        "user": {
+            "username": username or role,
+            "display_name": display_name or f"{role.title()} User",
+            "role": role,
+            "via_token": False,
+        },
+        "permissions": dict(permissions or {}),
+        "aisles_restricted": bool(restricted),
+        "aisles": list(aisles or []),
+        "must_change_password": False,
+    }
+    return ident
+
+
+class FakeCloudSyncError(RuntimeError):
+    def __init__(self, message, status=0, data=None):
+        super().__init__(message)
+        self.status = int(status or 0)
+        self.data = data or {}
+
+
+class FakeCloudConflictError(FakeCloudSyncError):
+    def __init__(self, data):
+        super().__init__(data.get("message") or "Conflict on another device",
+                         409, data)
+
+
+class FakeCloudConfig:
+    def __init__(self, url="", token="", path=None, operator="", device=""):
+        self.url = url
+        self.token = token
+        self.path = path
+        self.operator = operator
+        self.device = device
+
+    @property
+    def configured(self):
+        return bool(self.url.strip() and self.token.strip())
+
+
+class FakeCloud:
+    """Injectable cloud_sync double: records operations, never touches network."""
+
+    DEFAULT_CLOUD_URL = "https://cloud.example.invalid"
+    CloudSyncError = FakeCloudSyncError
+    CloudConflictError = FakeCloudConflictError
+    CloudConfig = FakeCloudConfig
+
+    def __init__(self, url="https://cloud.example.invalid", token="tok"):
+        self.url = url
+        self.token = token
+        self.config_paths = []
+        self.saved = []
+        self.ops = []
+        self.raise_on = {}
+        self.results = {}
+        self.summaries = {}
+        self.progress_messages = []
+        self.live_calls = []
+        self.live_responses = []
+        self.live_errors = []
+        self.live_handler = None
+        self.export_data = {
+            "databases": [{"slug": "default", "label": "Default"}],
+            "products": [],
+            "categories": ["Beverages", "Dairy"],
+        }
+        self.export_error = None
+        self.refresh_calls = []
+        self.refresh_error = None
+        self.refresh_impl = None
+        self.refresh_result = None
+
+    # -- config ------------------------------------------------------------
+    def load_cloud_config(self, path=None):
+        self.config_paths.append(path)
+        return FakeCloudConfig(url=self.url, token=self.token, path=path)
+
+    def save_cloud_config(self, url, token, path=None, operator=None, device=None):
+        self.saved.append({"url": url, "token": token, "path": path})
+        self.url, self.token = url, token
+        return path
+
+    # -- sync modes --------------------------------------------------------
+    def _run_op(self, op, registry, cfg, progress):
+        self.ops.append({"op": op, "registry": registry, "cfg": cfg})
+        if progress:
+            progress(f"{op}: syncing…")
+            self.progress_messages.append(f"{op}: syncing…")
+        if self.raise_on.get(op):
+            exc = self.raise_on[op]
+            raise exc if isinstance(exc, Exception) else RuntimeError(str(exc))
+        result = self.results.get(op, {"op": op, "products_added": 0})
+        return result
+
+    def push_local_additions(self, registry, cfg, progress=None):
+        return self._run_op("push", registry, cfg, progress)
+
+    def pull_cloud_additions(self, registry, cfg, progress=None):
+        return self._run_op("pull", registry, cfg, progress)
+
+    def merge_catalogs(self, registry, cfg, progress=None):
+        return self._run_op("merge", registry, cfg, progress)
+
+    def wipe_local_refresh(self, registry, cfg, progress=None):
+        return self._run_op("wipe", registry, cfg, progress)
+
+    def summarize_result(self, mode, result):
+        if mode in self.summaries:
+            return self.summaries[mode]
+        return f"{mode.title()} complete: {result.get('products_added', 0)} product(s)."
+
+    # -- live mode ---------------------------------------------------------
+    def export_cloud_inventory(self, cfg):
+        self.live_calls.append(("export", cfg))
+        if self.export_error is not None:
+            raise self.export_error
+        return self.export_data
+
+    def live_refresh_mirror(self, registry, cfg, export_data=None):
+        self.refresh_calls.append({"registry": registry, "cfg": cfg,
+                                   "export": export_data})
+        if self.refresh_error is not None:
+            raise self.refresh_error
+        if self.refresh_impl is not None:
+            return self.refresh_impl(registry, cfg, export_data)
+        if self.refresh_result is not None:
+            return self.refresh_result
+        data = export_data if export_data is not None else self.export_data
+        return self._apply_mirror(registry, data)
+
+    @staticmethod
+    def _apply_mirror(registry, export):
+        """Pure local mirror fill (no network) used by the fake."""
+        registry.base_dir.mkdir(parents=True, exist_ok=True)
+        databases = [d for d in (export.get("databases") or []) if d.get("slug")]
+        products = [p for p in (export.get("products") or [])
+                    if p.get("db_slug") and p.get("upc")]
+        by_db = {}
+        for p in products:
+            by_db.setdefault(str(p["db_slug"]), []).append(p)
+        changed = 0
+        for d in databases:
+            slug = str(d["slug"])
+            path = registry.base_dir / f"{slug}.db"
+            db = idb.InventoryDB(str(path))
+            try:
+                changed += db.replace_products(by_db.get(slug, []))
+            finally:
+                db.close()
+        labels = [str(d.get("label") or idb.display_label(str(d["slug"])))
+                  for d in databases]
+        if labels:
+            registry.set_order(labels)
+        return {"databases": len(databases), "products": len(products),
+                "changed": changed}
+
+    def live_request(self, cfg, method, path, payload=None, timeout=30):
+        call = {"cfg": cfg, "method": method, "path": path,
+                "payload": dict(payload or {}), "timeout": timeout}
+        self.live_calls.append(call)
+        if self.live_errors:
+            exc = self.live_errors.pop(0)
+            if isinstance(exc, Exception):
+                raise exc
+        if self.live_handler is not None:
+            return self.live_handler(cfg, method, path, payload, timeout)
+        if self.live_responses:
+            nxt = self.live_responses.pop(0)
+            if isinstance(nxt, Exception):
+                raise nxt
+            return nxt
+        return {}
+
+
 class QtInventoryCase(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory(prefix="inventory-qt-test-")
@@ -96,9 +319,32 @@ class QtInventoryCase(unittest.TestCase):
 
     def make_window(self, **kwargs) -> InventoryMainWindow:
         kwargs.setdefault("databases_dir", self.dbdir)
+        kwargs.setdefault("workflow_state_path", self.tmp / "workflow-session.json")
+        kwargs.setdefault("cloud_config_path", self.tmp / "cloud-sync.json")
+        kwargs.setdefault("workflow_client", FakeWorkflowClient())
         w = InventoryMainWindow(**kwargs)
         self._windows.append(w)
         return w
+
+    def create_aisles(self, *labels: str) -> None:
+        reg = idb.DatabaseRegistry(base_dir=self.dbdir)
+        for label in labels:
+            db = reg.open(label)
+            db.close()
+
+    def seed_rows(self, w: InventoryMainWindow, upc: str = UPC_A,
+                  title: str = "Test Product", qty: int = 1, **extra) -> dict:
+        return self.seed_found(w, upc, title=title, qty=qty, **extra)
+
+    def wait_until(self, predicate, timeout: float = 5.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            APP.processEvents()
+            if predicate():
+                return True
+            time.sleep(0.01)
+        APP.processEvents()
+        return bool(predicate())
 
     @staticmethod
     def seed_found(w: InventoryMainWindow, upc: str, title: str = "Test Product",
@@ -1310,8 +1556,6 @@ class TestUndoExportDataQualityStubs(QtInventoryCase):
             for key, title in STUB_TOOLS:
                 handler = getattr(w, {"price_batches": "stub_price_batches",
                                       "category_changes": "stub_category_changes",
-                                      "workflow": "stub_workflow",
-                                      "sync_data": "stub_sync_data",
                                       "copos_populate": "stub_copos_populate",
                                       "manage_categories": "stub_manage_categories"}[key])
                 message = handler()
@@ -1324,10 +1568,17 @@ class TestUndoExportDataQualityStubs(QtInventoryCase):
             w.refresh_code(UPC_A)
             self.assertEqual(w.db.get(UPC_A)["lookup_status"], "not_found")
             self.assertEqual(network_calls, [])
+        # workflow / sync are real features now (wired actions/buttons, no stub)
         self.assertEqual(set(w.stub_actions), {k for k, _t in STUB_TOOLS})
         for act in w.stub_actions.values():
             self.assertIn("not wired in PySide6 port yet", act.toolTip())
         self.assertIn("not wired in PySide6 port yet", w.log_text())
+        self.assertFalse(hasattr(w, "stub_workflow"))
+        self.assertFalse(hasattr(w, "stub_sync_data"))
+        self.assertTrue(w.workflow_btn.isEnabled())
+        self.assertFalse("not wired" in (w.workflow_action.toolTip() or ""))
+        self.assertFalse("not wired" in (w.sync_action.toolTip() or ""))
+        self.assertEqual(len(STUB_TOOLS), 4)
 
     def test_parity_roundtrip_reopen_upstream_inventorydb(self):
         def provider(code):
@@ -1392,10 +1643,22 @@ class TestUndoExportDataQualityStubs(QtInventoryCase):
         self.assertIsNone(args.spoilage_db)
         self.assertTrue(args.offline)
         self.assertFalse(args.online)
-        args = parser.parse_args(["--db", "x.db", "--spoilage-db", "s.db", "--online"])
+        self.assertIsNone(args.workflow_session)
+        self.assertIsNone(args.cloud_config)
+        args = parser.parse_args(["--db", "x.db", "--spoilage-db", "s.db", "--online",
+                                  "--workflow-session", "wf.json",
+                                  "--cloud-config", "cloud.json"])
         self.assertEqual(args.db, "x.db")
         self.assertEqual(args.spoilage_db, "s.db")
         self.assertTrue(args.online)
+        self.assertEqual(args.workflow_session, "wf.json")
+        self.assertEqual(args.cloud_config, "cloud.json")
+        # default paths live under the app's git-ignored data folder
+        bare = InventoryMainWindow(databases_dir=self.dbdir,
+                                   workflow_client=FakeWorkflowClient())
+        self._windows.append(bare)
+        self.assertEqual(bare.workflow_state_path, APP_DIR / "data" / "workflow-session.json")
+        self.assertEqual(bare.cloud_config_path, APP_DIR / "data" / "cloud-sync.json")
         # demo seeding only writes inside the given (temp) folder
         demo_dir = self.tmp / "demo-databases"
         self.assertTrue(ensure_demo_databases(demo_dir))
@@ -1420,6 +1683,1401 @@ class TestUndoExportDataQualityStubs(QtInventoryCase):
         self.assertEqual(w.label, idb.DatabaseRegistry.label_for_path(explicit))
         self.assertEqual(w.model.rowCount(), 1)
         self.assertEqual(w.db.get(UPC_A)["quantity_on_hand"], 2)
+
+
+# ── Workflow integration (wave 1) ─────────────────────────────────────
+class TestWorkflowIntegration(QtInventoryCase):
+    def test_workflow_badge_controls_and_role_default_permissions(self):
+        staff = wf_identity("staff", "sam", "Sam Staff")
+        w = self.make_window(workflow_client=FakeWorkflowClient(staff, True))
+        self.assertEqual(w.workflow_badge.text(), "Workflow: Sam Staff (Staff) · ")
+        self.assertEqual(w._workflow_access_label(), "write")
+        # exact upstream permission keys + role fallbacks
+        self.assertTrue(w._workflow_perm("canAuditCatalog"))
+        self.assertTrue(w._workflow_perm("canExport"))
+        self.assertTrue(w._workflow_perm("canWriteInventory"))
+        self.assertTrue(w._workflow_perm("canAmendInventory"))
+        self.assertTrue(w._workflow_perm("canAuditInventory"))
+        self.assertTrue(w._workflow_perm("canWriteSpoilage"))
+        for key in ("canEditProductMetadata", "canDeleteInventory", "canRelookup",
+                    "canManageDatabases", "canAddCategory", "canSyncWrite",
+                    "canManageUsers"):
+            self.assertFalse(w._workflow_perm(key), key)
+        self.assertFalse(w.new_db_btn.isEnabled())
+        self.assertFalse(w.edit_db_btn.isEnabled())
+        self.assertFalse(w.add_cat_btn.isEnabled())
+        self.assertFalse(w.sync_btn.isEnabled())
+        self.assertTrue(w.live_btn.isEnabled())
+        self.assertTrue(w.audit_btn.isEnabled())
+        self.assertTrue(w.inventory_audit_btn.isEnabled())
+        self.assertTrue(w.undo_btn.isEnabled())
+        self.assertTrue(w.anomalies_btn.isEnabled())
+        self.assertTrue(w.dq_btn.isEnabled())
+        self.assertTrue(w.scan_entry.isEnabled())
+        self.assertTrue(w.add_btn.isEnabled())
+        self.seed_found(w, UPC_A, title="Row", qty=2)
+        w.refresh_list()
+        w.select_row(UPC_A)
+        self.assertTrue(w.details_btn.isEnabled())
+        self.assertFalse(w.relookup_btn.isEnabled())
+        self.assertTrue(w.plus1_btn.isEnabled())
+        self.assertTrue(w.minus1_btn.isEnabled())
+        self.assertFalse(w.delete_btn.isEnabled())
+        self.assertTrue(w.table_cat_combo.isEnabled())
+        self.assertTrue(w.discontinued_check.isEnabled())
+
+        # readonly: read access, only audit catalog / export remain
+        rita = wf_identity("readonly", "rita", "Rita Readonly")
+        w2 = self.make_window(workflow_client=FakeWorkflowClient(rita, True))
+        self.assertEqual(w2._workflow_access_label(), "read")
+        self.assertEqual(w2.workflow_badge.text(), "Workflow: Rita Readonly (Read-only) · ")
+        self.assertTrue(w2._workflow_perm("canAuditCatalog"))
+        self.assertTrue(w2._workflow_perm("canExport"))
+        for key in ("canWriteInventory", "canAmendInventory", "canAuditInventory",
+                    "canEditProductMetadata", "canDeleteInventory", "canRelookup",
+                    "canManageDatabases", "canAddCategory", "canSyncWrite"):
+            self.assertFalse(w2._workflow_perm(key), key)
+        for btn in (w2.new_db_btn, w2.edit_db_btn, w2.add_cat_btn, w2.sync_btn,
+                    w2.live_btn, w2.inventory_audit_btn, w2.undo_btn):
+            self.assertFalse(btn.isEnabled(), btn.text())
+        self.assertTrue(w2.audit_btn.isEnabled())
+        self.assertTrue(w2.anomalies_btn.isEnabled())
+        self.assertTrue(w2.dq_btn.isEnabled())
+        self.assertFalse(w2.scan_entry.isEnabled())
+        self.assertFalse(w2.add_btn.isEnabled())
+        self.seed_found(w2, UPC_A, title="Row", qty=2)
+        w2.refresh_list()
+        w2.select_row(UPC_A)
+        for btn in w2.action_buttons + [w2.details_btn]:
+            self.assertFalse(btn.isEnabled(), btn.text())
+        self.assertFalse(w2.table_cat_combo.isEnabled())
+        self.assertFalse(w2.discontinued_check.isEnabled())
+
+        # manager: metadata / delete / relookup yes, admin-only no
+        mona = wf_identity("manager", "mona", "Mona Manager")
+        w3 = self.make_window(workflow_client=FakeWorkflowClient(mona, True))
+        self.assertEqual(w3._workflow_access_label(), "manage")
+        self.assertEqual(w3.workflow_badge.text(), "Workflow: Mona Manager (Manager) · ")
+        for key in ("canEditProductMetadata", "canDeleteInventory", "canRelookup",
+                    "canWriteInventory", "canAmendInventory", "canAuditInventory",
+                    "canAuditCatalog"):
+            self.assertTrue(w3._workflow_perm(key), key)
+        for key in ("canManageDatabases", "canAddCategory", "canSyncWrite",
+                    "canManageUsers"):
+            self.assertFalse(w3._workflow_perm(key), key)
+        self.assertFalse(w3.new_db_btn.isEnabled())
+        self.assertFalse(w3.add_cat_btn.isEnabled())
+        self.assertFalse(w3.sync_btn.isEnabled())
+        self.assertTrue(w3.live_btn.isEnabled())
+        self.seed_found(w3, UPC_A, title="Row", qty=2)
+        w3.refresh_list()
+        w3.select_row(UPC_A)
+        for btn in w3.action_buttons + [w3.details_btn]:
+            self.assertTrue(btn.isEnabled(), btn.text())
+
+        # admin: everything enabled
+        ada = wf_identity("admin", "ada", "Ada Admin")
+        w4 = self.make_window(workflow_client=FakeWorkflowClient(ada, True))
+        self.assertEqual(w4._workflow_access_label(), "manage")
+        for key in ("canManageDatabases", "canAddCategory", "canSyncWrite",
+                    "canManageUsers", "canEditProductMetadata", "canDeleteInventory",
+                    "canRelookup", "canWriteInventory", "canAuditInventory",
+                    "canAuditCatalog", "canExport"):
+            self.assertTrue(w4._workflow_perm(key), key)
+        for btn in (w4.new_db_btn, w4.edit_db_btn, w4.add_cat_btn, w4.sync_btn,
+                    w4.live_btn, w4.audit_btn, w4.inventory_audit_btn, w4.undo_btn):
+            self.assertTrue(btn.isEnabled(), btn.text())
+
+        # explicit permissions override role defaults both ways
+        custom = wf_identity("manager", "mona", "Mona Manager", permissions={
+            "canManageDatabases": True, "canAddCategory": True, "canSyncWrite": True,
+            "canWriteInventory": False, "canDeleteInventory": False,
+            "canRelookup": False, "canAuditCatalog": False, "canAuditInventory": False,
+            "canEditProductMetadata": False, "canManageUsers": False,
+            "canExport": False,
+        })
+        w5 = self.make_window(workflow_client=FakeWorkflowClient(custom, True))
+        self.assertTrue(w5.new_db_btn.isEnabled())
+        self.assertTrue(w5.edit_db_btn.isEnabled())
+        self.assertTrue(w5.add_cat_btn.isEnabled())
+        self.assertTrue(w5.sync_btn.isEnabled())
+        self.assertFalse(w5.live_btn.isEnabled())
+        self.assertFalse(w5.audit_btn.isEnabled())
+        self.assertFalse(w5.inventory_audit_btn.isEnabled())
+        self.assertFalse(w5.undo_btn.isEnabled())
+
+        # offline identity suffix on the badge; no identity clears the badge
+        offline = wf_identity("admin", "ada", "Ada Admin")
+        w6 = self.make_window(workflow_client=FakeWorkflowClient(offline, False))
+        self.assertEqual(w6.workflow_badge.text(),
+                         "Workflow: Ada Admin (Admin) · offline identity · ")
+        w7 = self.make_window()
+        self.assertEqual(w7.workflow_badge.text(), "")
+        self.assertEqual(w7._workflow_access_label(), "manage")
+
+    def test_blocked_actions_logs_readonly_no_access_and_perm_denials(self):
+        rita = wf_identity("readonly", "rita", "Rita Readonly")
+        w = self.make_window(workflow_client=FakeWorkflowClient(rita, True))
+        self.seed_found(w, UPC_A, title="Row", qty=2)
+        w.refresh_list()
+        w.select_row(UPC_A)
+        w.ask_confirm = lambda title, text: True
+        self.assertEqual(w.db.get(UPC_A)["quantity_on_hand"], 2)
+
+        w.clear_log()
+        w.process_scan(UPC_B)
+        self.assertIn("Workflow: Rita Readonly has read-only access to 'Default' — "
+                      "scan products blocked.", w.log_text())
+        self.assertIsNone(w.db.get(UPC_B))
+
+        w.clear_log()
+        self.assertEqual(w._adjust_qty(1), 0)
+        self.assertIn("amend quantities blocked.", w.log_text())
+        self.assertEqual(w.db.get(UPC_A)["quantity_on_hand"], 2)
+
+        w.clear_log()
+        self.assertEqual(w._delete_selected(), 0)
+        self.assertIn("delete products blocked.", w.log_text())
+        self.assertIsNotNone(w.db.get(UPC_A))
+
+        w.clear_log()
+        self.assertEqual(w._refresh_selected(), 0)
+        self.assertIn("re-lookup products blocked.", w.log_text())
+
+        w.clear_log()
+        self.assertIsNone(w.show_details(UPC_A))
+        self.assertIn("edit products blocked.", w.log_text())
+
+        w.clear_log()
+        ok, empty = w._save_product(UPC_A, {"brand": "Nope"})
+        self.assertFalse(ok)
+        self.assertEqual(empty, "Your workflow role only has read access to this aisle.")
+        self.assertIn("edit products blocked.", w.log_text())
+        self.assertEqual(w.db.get(UPC_A)["brand"], "Test Brand")
+
+        w.clear_log()
+        ok, msg = w.manual_add_product({"upc": UPC_B, "title": "Nope"})
+        self.assertFalse(ok)
+        self.assertIn("read access", msg)
+        self.assertIn("add products blocked.", w.log_text())
+        w.clear_log()
+        self.assertIsNone(w._open_manual_add())
+        self.assertIn("add products blocked.", w.log_text())
+
+        w.clear_log()
+        self.assertFalse(w.set_category_for_code(UPC_A, "Milk"))
+        self.assertIn("edit categories blocked.", w.log_text())
+        self.assertEqual(w.db.get(UPC_A)["category"], "Beverages")
+        w.clear_log()
+        self.assertEqual(w.set_discontinued([UPC_A], 1), 0)
+        self.assertIn("edit products blocked.", w.log_text())
+
+        w.clear_log()
+        self.assertIsNone(w._show_undo_history())
+        self.assertIn("undo changes blocked.", w.log_text())
+        w.clear_log()
+        self.assertIsNone(w._open_sync_data_ui())
+        self.assertIn("sync data blocked.", w.log_text())
+        w.clear_log()
+        self.assertFalse(w._toggle_live_mode())
+        self.assertIn("use Live Mode blocked.", w.log_text())
+        w.clear_log()
+        w.toggle_inventory_audit_mode()
+        self.assertFalse(w.inventory_audit_mode)
+        self.assertIn("run audit inventory blocked.", w.log_text())
+
+        w.clear_log()
+        ok, msg = w.create_database("Blocked Aisle")
+        self.assertFalse(ok)
+        self.assertIn("manage databases blocked.", w.log_text())
+        w.clear_log()
+        w._new_database_ui()
+        self.assertIn("manage databases blocked.", w.log_text())
+        w.clear_log()
+        self.assertIsNone(w._edit_databases_ui())
+        self.assertIn("manage databases blocked.", w.log_text())
+        w.clear_log()
+        ok, msg = w.add_category("Blocked Category")
+        self.assertFalse(ok)
+        self.assertIn("edit categories blocked.", w.log_text())
+        w.clear_log()
+        w._add_category_ui()
+        self.assertIn("edit categories blocked.", w.log_text())
+        w.clear_log()
+        ok, msg = w._delete_product_from_dialog(UPC_A)
+        self.assertFalse(ok)
+        self.assertIn("delete products blocked.", w.log_text())
+
+        # permission denial (write access but perm false) logs a blocked message
+        sam = wf_identity("staff", "sam", "Sam Staff")
+        ws = self.make_window(workflow_client=FakeWorkflowClient(sam, True))
+        self.seed_found(ws, UPC_A, title="Row", qty=2)
+        ws.refresh_list()
+        ws.select_row(UPC_A)
+        ws.ask_confirm = lambda title, text: True
+        ws.clear_log()
+        self.assertEqual(ws._delete_selected(), 0)
+        self.assertIn("Workflow: delete products blocked — your account does not "
+                      "have permission for this action.", ws.log_text())
+        ws.clear_log()
+        self.assertEqual(ws._refresh_selected(), 0)
+        self.assertIn("re-lookup products blocked", ws.log_text())
+        ws.clear_log()
+        ok, msg = ws.create_database("Nope")
+        self.assertFalse(ok)
+        self.assertIn("manage databases blocked", ws.log_text())
+        ws.clear_log()
+        ok, msg = ws.add_category("Nope")
+        self.assertFalse(ok)
+        self.assertIn("edit categories blocked", ws.log_text())
+        ws.clear_log()
+        self.assertIsNone(ws._open_sync_data_ui())
+        self.assertIn("sync data blocked", ws.log_text())
+
+        # restricted identity with no aisle access -> "has no access" message
+        other = wf_identity("staff", "sam", "Sam Staff", restricted=True,
+                            aisles=[{"slug": "other", "label": "Other", "access": "write"}])
+        wn = self.make_window(databases_dir=self.tmp / "noaccess-dbs",
+                              workflow_client=FakeWorkflowClient(other, True))
+        self.assertEqual(wn._workflow_access_label(), "none")
+        wn.clear_log()
+        wn.process_scan(UPC_A)
+        self.assertIn("Workflow: Sam Staff has no access to 'Default' — "
+                      "scan products blocked.", wn.log_text())
+        self.assertIsNone(wn.db.get(UPC_A))
+        self.assertEqual(wn._workflow_allowed_labels(["Default", "Other"]), ["Other"])
+
+        # explicit canAuditCatalog / canExport denials
+        noaudit = wf_identity("admin", "ada", "Ada Admin",
+                              permissions={"canAuditCatalog": False, "canExport": False})
+        wa = self.make_window(workflow_client=FakeWorkflowClient(noaudit, True))
+        wa.clear_log()
+        wa.toggle_audit_mode()
+        self.assertFalse(wa.audit_mode)
+        self.assertIn("Workflow: audit catalog is not allowed for this account.",
+                      wa.log_text())
+        out = self.tmp / "blocked.json"
+        wa.clear_log()
+        self.assertEqual(wa.export_to(out, "json"), 0)
+        self.assertIn("Workflow: export is not allowed for this account.", wa.log_text())
+        wa.clear_log()
+        wa._export_ui("csv")
+        self.assertIn("Workflow: export is not allowed for this account.", wa.log_text())
+        self.assertFalse(out.exists())
+
+    def test_allowed_actions_staff_manager_and_admin(self):
+        # staff: write actions allowed, delete/relookup/admin tools blocked
+        sam = wf_identity("staff", "sam", "Sam Staff")
+        w = self.make_window(workflow_client=FakeWorkflowClient(sam, True))
+        self.seed_found(w, UPC_A, title="Staff Row", qty=2)
+        w.refresh_list()
+        w.process_scan(UPC_A)
+        self.assertEqual(w.db.get(UPC_A)["quantity_on_hand"], 3)
+        w.select_row(UPC_A)
+        self.assertEqual(w._adjust_qty(1), 4)
+        self.assertEqual(w.db.get(UPC_A)["quantity_on_hand"], 4)
+        self.assertTrue(w.set_category_for_code(UPC_A, "Milk"))
+        self.assertEqual(w.db.get(UPC_A)["category"], "Milk")
+        self.assertEqual(w.set_discontinued([UPC_A], 1), 1)
+        self.assertEqual(w.db.get(UPC_A)["discontinued"], 1)
+        ok, row = w._save_product(UPC_A, {"brand": "Updated Brand"})
+        self.assertTrue(ok)
+        self.assertEqual(row["brand"], "Updated Brand")
+        ok, added = w.manual_add_product({
+            "upc": UPC_B, "title": "Staff Added", "quantity_on_hand": 1,
+            "shelf_stock": 1, "back_stock": 0})
+        self.assertTrue(ok)
+        self.assertEqual(w.db.get(UPC_B)["title"], "Staff Added")
+        manual_dlg = w._open_manual_add()
+        self.assertIsNotNone(manual_dlg)
+        manual_dlg.close()
+        self.assertTrue(w.toggle_audit_mode.__self__ is w)
+        w.toggle_audit_mode()
+        self.assertTrue(w.audit_mode)
+        w.toggle_audit_mode()
+
+        # manager: relookup + delete + undo + audit inventory allowed
+        def provider(code):
+            return ({"lookup_status": "found", "title": "Refreshed Row",
+                     "brand": "Provider Brand", "vendor": "V",
+                     "category": "Beverages", "size": "1 L",
+                     "srp": 1.0, "cost": 0.5}, ["testdb"])
+
+        mona = wf_identity("manager", "mona", "Mona Manager")
+        wm = self.make_window(workflow_client=FakeWorkflowClient(mona, True),
+                              lookup_provider=provider)
+        self.seed_found(wm, UPC_A, title="Manager Row", qty=2)
+        wm.refresh_list()
+        wm.select_row(UPC_A)
+        self.assertEqual(wm._refresh_selected(), 1)
+        self.assertEqual(wm.db.get(UPC_A)["title"], "Refreshed Row")
+        undo_dlg = wm._show_undo_history()
+        self.assertIsNotNone(undo_dlg)
+        undo_dlg.close()
+        wm.toggle_inventory_audit_mode()
+        self.assertTrue(wm.inventory_audit_mode)
+        wm.toggle_inventory_audit_mode()
+        self.assertFalse(wm.inventory_audit_mode)
+        wm.select_row(UPC_A)
+        wm.ask_confirm = lambda title, text: True
+        self.assertEqual(wm._delete_selected(), 1)
+        self.assertIsNone(wm.db.get(UPC_A))
+
+        # admin: databases, categories, edit databases dialog, sync dialog
+        ada = wf_identity("admin", "ada", "Ada Admin")
+        cloud = FakeCloud()
+        wa = self.make_window(workflow_client=FakeWorkflowClient(ada, True),
+                              cloud_api=cloud)
+        ok, label = wa.create_database("Aisle X")
+        self.assertTrue(ok)
+        self.assertEqual(label, "Aisle x")
+        self.assertEqual(wa.label, "Aisle x")
+        ok, msg = wa.add_category("Test Cat")
+        self.assertTrue(ok)
+        self.assertIn("Test Cat", wa.category_reg.list_categories())
+        edit_dlg = wa._edit_databases_ui()
+        self.assertIsNotNone(edit_dlg)
+        edit_dlg.close()
+        copied_label = idb.DatabaseRegistry(base_dir=self.dbdir).copy_target("Aisle x")
+        self.assertTrue(wa.copy_database("Aisle x")[0])
+        ok, msg = wa.delete_database(copied_label)
+        self.assertTrue(ok)
+        with mock.patch("suiteqt.dialogs.PromptDialog.exec", return_value=0):
+            wa._new_database_ui()
+            wa._add_category_ui()
+        sync_dlg = wa._open_sync_data_ui()
+        self.assertIsInstance(sync_dlg, SyncDataDialog)
+        sync_dlg.close()
+        export_path = self.tmp / "admin-export.json"
+        self.seed_found(wa, UPC_A, title="Admin Row", qty=1)
+        self.assertEqual(wa.export_to(export_path, "json"), 1)
+        self.assertTrue(export_path.exists())
+
+    def test_identity_callback_switches_db_updates_controls_and_badge(self):
+        self.create_aisles("Default", "Dairy")
+        reg = idb.DatabaseRegistry(base_dir=self.dbdir)
+        reg.set_order(["Default", "Dairy"])
+        ada = wf_identity("admin", "ada", "Ada Admin")
+        w = self.make_window(workflow_client=FakeWorkflowClient(ada, True))
+        self.assertEqual(w.label, "Default")
+        self.assertEqual(w.db_combo.currentText(), "Default")
+        self.assertEqual(list(w.db_combo.itemText(i)
+                              for i in range(w.db_combo.count())), ["Default", "Dairy"])
+        self.assertTrue(w.new_db_btn.isEnabled())
+
+        sam = wf_identity("staff", "sam", "Sam Staff", restricted=True,
+                          aisles=[{"slug": "dairy", "label": "Dairy", "access": "read"}])
+        w._on_workflow_identity(sam)
+        self.assertIs(w.workflow_identity, sam)
+        self.assertEqual(w.label, "Dairy")
+        self.assertEqual(w._current_slug(), "dairy")
+        self.assertTrue(Path(w.db_path).name.startswith("dairy"))
+        self.assertEqual(w._workflow_access_label(), "read")
+        self.assertEqual(w.workflow_badge.text(), "Workflow: Sam Staff (Staff) · ")
+        self.assertEqual(list(w.db_combo.itemText(i)
+                              for i in range(w.db_combo.count())), ["Dairy"])
+        self.assertFalse(w.new_db_btn.isEnabled())
+        self.assertFalse(w.scan_entry.isEnabled())
+        self.assertFalse(w.live_btn.isEnabled())
+        self.assertIn("Switched from 'Default' to 'Dairy'", w.log_text())
+        # a combo switch to a forbidden/missing aisle is blocked before switching
+        w.clear_log()
+        w._on_db_combo_changed("Default")
+        self.assertEqual(w.label, "Dairy")
+        self.assertIn("Workflow: no access to database 'Default'.", w.log_text())
+
+        # callback(None) clears identity -> defaults restore controls + badge
+        w._on_workflow_identity(None)
+        self.assertIsNone(w.workflow_identity)
+        self.assertEqual(w.workflow_badge.text(), "")
+        self.assertEqual(w._workflow_access_label(), "manage")
+        self.assertTrue(w.scan_entry.isEnabled())
+        self.assertTrue(w.new_db_btn.isEnabled())
+        self.assertTrue(w.live_btn.isEnabled())
+        self.assertEqual(list(w.db_combo.itemText(i)
+                              for i in range(w.db_combo.count())), ["Default", "Dairy"])
+
+    def test_open_workflow_ui_passes_contract_and_reuses_window(self):
+        ada = wf_identity("admin", "ada", "Ada Admin")
+        fake_wf = FakeWorkflowClient(ada, True)
+        w = self.make_window(workflow_client=fake_wf)
+        self.seed_found(w, UPC_A, title="Row", qty=1)
+        opened = []
+        win = FakeWorkflowWindow()
+
+        def opener(parent=None, **kwargs):
+            opened.append((parent, kwargs))
+            return win
+
+        with mock.patch("suiteqt.workflow_ui.open_workflow_window",
+                        side_effect=opener) as patched:
+            result = w._open_workflow_ui()
+            self.assertIs(result, win)
+            self.assertIs(w.workflow_window, win)
+            self.assertEqual(patched.call_count, 1)
+            parent, kwargs = opened[0]
+            self.assertIs(parent, w)
+            self.assertIs(kwargs["client"], fake_wf)
+            self.assertEqual(kwargs["app_name"], "Barcode Inventory")
+            self.assertEqual(kwargs["on_identity"], w._on_workflow_identity)
+            self.assertEqual(kwargs["on_open_price_batches"], w.stub_price_batches)
+            self.assertEqual(kwargs["on_open_category_changes"],
+                             w.stub_category_changes)
+            # visible existing window is raised/refreshed, not opened twice
+            again = w._open_workflow_ui()
+            self.assertIs(again, win)
+            self.assertEqual(patched.call_count, 1)
+            self.assertEqual(win.refreshed, 1)
+            self.assertEqual(win.raised, 1)
+            self.assertEqual(win.activated, 1)
+            # hidden window is reopened
+            win.visible = False
+            w._open_workflow_ui()
+            self.assertEqual(patched.call_count, 2)
+            # the window's on_identity callback drives the app permissions
+            callback = kwargs["on_identity"]
+            staff = wf_identity("staff", "sam", "Sam Staff")
+            callback(staff)
+            self.assertIs(w.workflow_identity, staff)
+            self.assertEqual(w.workflow_badge.text(), "Workflow: Sam Staff (Staff) · ")
+            self.assertFalse(w.new_db_btn.isEnabled())
+            self.assertTrue(w.live_btn.isEnabled())
+            callback(None)
+            self.assertEqual(w.workflow_badge.text(), "")
+            self.assertTrue(w.new_db_btn.isEnabled())
+        # callback hooks resolve to the remaining stub tools
+        self.assertIn("not wired", w.stub_price_batches())
+        self.assertIn("not wired", w.stub_category_changes())
+
+    def test_cached_identity_restored_from_temp_state_file_without_network(self):
+        state_path = self.tmp / "workflow-session.json"
+        ada = wf_identity("admin", "ada", "Ada Admin")
+        state_path.write_text(json.dumps({
+            "base_url": "https://workflow.example.invalid",
+            "cookies": [], "identity": ada}), encoding="utf-8")
+        client = wf_client.WorkflowClient(
+            base_url="https://workflow.example.invalid", state_path=state_path)
+
+        def blocked(*args, **kwargs):
+            raise AssertionError("network access attempted")
+
+        with mock.patch("socket.socket", side_effect=blocked), \
+                mock.patch("urllib.request.urlopen", side_effect=blocked):
+            w = self.make_window(workflow_client=client)
+            self.assertEqual(w.workflow_identity["user"]["username"], "ada")
+            self.assertFalse(client.signed_in)
+            self.assertEqual(w.workflow_badge.text(),
+                             "Workflow: Ada Admin (Admin) · offline identity · ")
+            self.assertTrue(w.new_db_btn.isEnabled())
+            self.assertEqual(w._workflow_access_label(), "manage")
+
+            # restricted cached identity switches to its first allowed aisle
+            self.create_aisles("Default", "Dairy")
+            reg = idb.DatabaseRegistry(base_dir=self.dbdir)
+            reg.set_order(["Default", "Dairy"])
+            state2 = self.tmp / "workflow-session-2.json"
+            sam = wf_identity("staff", "sam", "Sam Staff", restricted=True,
+                              aisles=[{"slug": "dairy", "label": "Dairy",
+                                       "access": "read"}])
+            state2.write_text(json.dumps({
+                "base_url": "https://workflow.example.invalid",
+                "cookies": [], "identity": sam}), encoding="utf-8")
+            client2 = wf_client.WorkflowClient(
+                base_url="https://workflow.example.invalid", state_path=state2)
+            w2 = self.make_window(workflow_client=client2)
+            self.assertEqual(w2.label, "Dairy")
+            self.assertEqual(w2._workflow_access_label(), "read")
+            self.assertEqual(w2.workflow_badge.text(),
+                             "Workflow: Sam Staff (Staff) · offline identity · ")
+            self.assertFalse(w2.scan_entry.isEnabled())
+            self.assertEqual(list(w2.db_combo.itemText(i)
+                                  for i in range(w2.db_combo.count())), ["Dairy"])
+
+
+# ── Sync Data dialog (wave 1) ─────────────────────────────────────────
+class FakeCloudAgent:
+    def __init__(self):
+        self.pause_calls = []
+        self.resume_calls = []
+        self.stop_calls = []
+
+    def pause(self, *args, **kwargs):
+        self.pause_calls.append((args, kwargs))
+
+    def resume(self, *args, **kwargs):
+        self.resume_calls.append((args, kwargs))
+
+    def stop(self, *args, **kwargs):
+        self.stop_calls.append((args, kwargs))
+
+
+class TestSyncData(QtInventoryCase):
+    def test_sync_dialog_modes_labels_config_prefill_and_validation(self):
+        cloud = FakeCloud(url="https://cloud.example.invalid", token="secret-token")
+        w = self.make_window(cloud_api=cloud)
+        dlg = w._open_sync_data_ui()
+        self.assertIsInstance(dlg, SyncDataDialog)
+        self.assertIs(w._sync_data_dialog, dlg)
+        self.assertEqual(dlg.windowTitle(), "Sync Data")
+        self.assertEqual(cloud.config_paths, [w.cloud_config_path])
+        self.assertEqual([m[0] for m in SyncDataDialog.MODES],
+                         ["merge", "push", "pull", "wipe"])
+        self.assertEqual(set(dlg.mode_buttons), {"merge", "push", "pull", "wipe"})
+        for value, title, desc in SyncDataDialog.MODES:
+            self.assertEqual(dlg.mode_buttons[value].text(), title)
+            self.assertEqual(dlg.mode_descriptions[value].text(), desc)
+        self.assertEqual(dlg.current_mode(), "merge")
+        self.assertTrue(dlg.mode_buttons["merge"].isChecked())
+        for other in ("push", "pull", "wipe"):
+            self.assertFalse(dlg.mode_buttons[other].isChecked())
+        self.assertTrue(dlg.set_mode("wipe"))
+        self.assertEqual(dlg.current_mode(), "wipe")
+        self.assertTrue(dlg.mode_buttons["wipe"].isChecked())
+        self.assertFalse(dlg.mode_buttons["merge"].isChecked())
+        self.assertTrue(dlg.set_mode("merge"))
+        self.assertFalse(dlg.set_mode("nope"))
+        self.assertEqual(dlg.url_edit.text(), "https://cloud.example.invalid")
+        self.assertEqual(dlg.token_edit.text(), "secret-token")
+        self.assertEqual(dlg.token_edit.echoMode(), QLineEdit.EchoMode.Password)
+        self.assertEqual(dlg.status_label.text(), "Ready.")
+        self.assertEqual(dlg.error_label.text(), "")
+        # validation: token / URL required before saving config
+        dlg.token_edit.setText("")
+        self.assertFalse(dlg._run())
+        self.assertEqual(dlg.error_label.text(),
+                         "Enter the cloud URL and sync token first.")
+        self.assertEqual(cloud.saved, [])
+        dlg.url_edit.setText("   ")
+        dlg.token_edit.setText("tok")
+        self.assertFalse(dlg._run())
+        self.assertEqual(dlg.error_label.text(),
+                         "Enter the cloud URL and sync token first.")
+        self.assertEqual(cloud.saved, [])
+        self.assertTrue(dlg.run_btn.isEnabled())
+        # closing clears the app's dialog reference and stops polling
+        dlg.close()
+        self.assertTrue(dlg._closed)
+        self.assertIsNone(w._sync_data_dialog)
+        self.assertFalse(dlg._poll_timer.isActive())
+
+    def test_sync_merge_worker_saves_config_logs_and_reopens_db(self):
+        cloud = FakeCloud()
+        cloud.summaries["merge"] = "Merge complete: 2 new product(s)."
+        cloud.results["merge"] = {"products_added": 2}
+        w = self.make_window(cloud_api=cloud)
+        self.seed_found(w, UPC_A, title="Keep Row", qty=2)
+        old_db = w.db
+        w.search_entry.setText("Keep")
+        dlg = w._open_sync_data_ui()
+        dlg.url_edit.setText("https://cloud.example.invalid/")
+        dlg.token_edit.setText("new-token")
+        self.assertTrue(dlg._run())
+        self.assertTrue(dlg._running)
+        self.assertFalse(dlg.run_btn.isEnabled())
+        self.assertFalse(dlg.close_btn.isEnabled())
+        self.assertEqual(dlg.status_label.text(), "Starting sync…")
+        self.assertTrue(self.wait_until(lambda: dlg.completed))
+        self.assertTrue(dlg.finished_ok)
+        self.assertFalse(dlg._running)
+        self.assertEqual(dlg.last_summary, "Merge complete: 2 new product(s).")
+        self.assertEqual(dlg.status_label.text(), "Merge complete: 2 new product(s).")
+        self.assertTrue(dlg.run_btn.isEnabled())
+        self.assertTrue(dlg.close_btn.isEnabled())
+        self.assertEqual(cloud.saved, [{
+            "url": "https://cloud.example.invalid", "token": "new-token",
+            "path": w.cloud_config_path}])
+        self.assertEqual(len(cloud.ops), 1)
+        self.assertEqual(cloud.ops[0]["op"], "merge")
+        self.assertTrue(Path(cloud.ops[0]["registry"].base_dir) == self.dbdir)
+        self.assertEqual(cloud.ops[0]["cfg"].url, "https://cloud.example.invalid")
+        self.assertEqual(cloud.ops[0]["cfg"].token, "new-token")
+        self.assertEqual(cloud.progress_messages, ["merge: syncing…"])
+        self.assertIn("Sync Data — Merge complete: 2 new product(s).", w.log_text())
+        # database file reopened after sync, search cleared, row preserved
+        self.assertIsNot(w.db, old_db)
+        self.assertEqual(w.db.get(UPC_A)["title"], "Keep Row")
+        self.assertEqual(w.db.get(UPC_A)["quantity_on_hand"], 2)
+        self.assertEqual(w.label, "Default")
+        self.assertEqual(w.header_db_label.text(), "Default")
+        self.assertEqual(w.db_combo.currentText(), "Default")
+        self.assertEqual(w.search_entry.text(), "")
+        self.assertEqual(w.model.rowCount(), 1)
+        dlg.close()
+
+    def test_sync_pull_push_dispatch_and_failure_reporting(self):
+        cloud = FakeCloud()
+        cloud.summaries["pull"] = "Pull complete: 1 new product."
+        cloud.summaries["push"] = "Push complete: 3 new products."
+        w = self.make_window(cloud_api=cloud)
+        for mode in ("pull", "push"):
+            dlg = w._open_sync_data_ui()
+            dlg.set_mode(mode)
+            self.assertTrue(dlg._run())
+            self.assertTrue(self.wait_until(lambda d=dlg: d.completed))
+            self.assertTrue(dlg.finished_ok)
+            self.assertEqual(dlg.last_summary, cloud.summaries[mode])
+            self.assertEqual(cloud.ops[-1]["op"], mode)
+            self.assertIn(f"Sync Data — {cloud.summaries[mode]}", w.log_text())
+            dlg.close()
+        # failure path: worker raises -> error label/status/log + db reopened
+        cloud.raise_on["push"] = "network down"
+        old_db = w.db
+        dlg = w._open_sync_data_ui()
+        dlg.set_mode("push")
+        self.assertTrue(dlg._run())
+        self.assertTrue(self.wait_until(lambda: dlg.completed))
+        self.assertFalse(dlg.finished_ok)
+        self.assertEqual(dlg.failed_error, "network down")
+        self.assertEqual(dlg.error_label.text(), "Sync failed: network down")
+        self.assertEqual(dlg.status_label.text(), "Sync did not complete.")
+        self.assertEqual(dlg.last_summary, "")
+        self.assertIn("Sync Data (push) failed: network down", w.log_text())
+        self.assertTrue(dlg.run_btn.isEnabled())
+        self.assertTrue(dlg.close_btn.isEnabled())
+        # non-wipe failures keep the current DB open (upstream parity)
+        self.assertIs(w.db, old_db)
+        self.assertEqual(w.db.stats()["products"], 0)
+        dlg.close()
+
+    def test_sync_wipe_confirm_hooks_agent_and_failure_reopen(self):
+        cloud = FakeCloud()
+        cloud.summaries["wipe"] = "Wipe local & refresh complete: 1 database."
+        cloud.results["wipe"] = {"databases_replaced": 1}
+        w = self.make_window(cloud_api=cloud)
+        agent = FakeCloudAgent()
+        w.cloud_agent = agent
+        hook_calls = []
+        orig_before = w._cloud_sync_before_wipe
+
+        def before():
+            hook_calls.append("before")
+            orig_before()
+        w._cloud_sync_before_wipe = before
+        orig_resume = w._cloud_resume_after_manual
+
+        def resume():
+            hook_calls.append("resume")
+            orig_resume()
+        w._cloud_resume_after_manual = resume
+
+        dlg = w._open_sync_data_ui()
+        dlg.set_mode("wipe")
+        confirms = []
+        dlg.confirm = lambda title, text: confirms.append((title, text)) or False
+        self.assertFalse(dlg._run())
+        self.assertEqual(confirms[0][0], "Wipe local & refresh")
+        self.assertIn("Back up all local databases", confirms[0][1])
+        self.assertIn("Cloud data is not affected.", confirms[0][1])
+        self.assertEqual(cloud.saved, [])
+        self.assertEqual(cloud.ops, [])
+        self.assertEqual(hook_calls, [])
+        # confirmed wipe runs before_wipe, worker, pause/resume agent hooks
+        dlg.confirm = lambda title, text: True
+        self.assertTrue(dlg._run())
+        self.assertIn("before", hook_calls)
+        self.assertTrue(self.wait_until(lambda: dlg.completed))
+        self.assertTrue(dlg.finished_ok)
+        self.assertEqual(cloud.ops[-1]["op"], "wipe")
+        self.assertEqual(cloud.ops[-1]["cfg"].url, "https://cloud.example.invalid")
+        self.assertIn("resume", hook_calls)
+        self.assertEqual(len(agent.pause_calls), 1)
+        self.assertEqual(agent.pause_calls[0][1], {"wait": True})
+        self.assertEqual(agent.resume_calls, [((), {"reload": True})])
+        self.assertIn("Sync Data — Wipe local & refresh complete: 1 database.",
+                      w.log_text())
+        dlg.close()
+        # wipe failure still reopens the DB and logs the mode + error
+        cloud.raise_on["wipe"] = "wipe boom"
+        old_db = w.db
+        dlg2 = w._open_sync_data_ui()
+        dlg2.set_mode("wipe")
+        dlg2.confirm = lambda title, text: True
+        self.assertTrue(dlg2._run())
+        self.assertTrue(self.wait_until(lambda: dlg2.completed))
+        self.assertFalse(dlg2.finished_ok)
+        self.assertEqual(dlg2.failed_error, "wipe boom")
+        self.assertIn("Sync Data (wipe) failed: wipe boom", w.log_text())
+        self.assertIsNot(w.db, old_db)
+        self.assertEqual(w.db.stats()["products"], 0)
+        dlg2.close()
+
+    def test_sync_unavailable_live_mode_existing_dialog_and_reopen_db(self):
+        cloud = FakeCloud()
+        w = self.make_window(cloud_api=cloud)
+        self.seed_found(w, UPC_A, title="Default Row", qty=1)
+        w.create_database("Dairy")
+        self.seed_found(w, UPC_B, title="Dairy Row", qty=3)
+        w._switch_db("Default")
+        # unavailable while Live Mode is active
+        w.live_mode = True
+        w.clear_log()
+        self.assertIsNone(w._open_sync_data_ui())
+        self.assertIn("Sync Data is unavailable in Live Mode — Live Mode already "
+                      "mirrors the cloud database; exit Live Mode to use manual "
+                      "Sync Data.", w.log_text())
+        w.live_mode = False
+        # single dialog is reused while open, replaced after close
+        d1 = w._open_sync_data_ui()
+        d2 = w._open_sync_data_ui()
+        self.assertIs(d1, d2)
+        d1.close()
+        self.assertIsNone(w._sync_data_dialog)
+        d3 = w._open_sync_data_ui()
+        self.assertIsNot(d3, d1)
+        d3.close()
+        # reopen with explicit label / slug match / unknown fallback
+        w.search_entry.setText("Default")
+        self.assertEqual(w._reopen_db_after_sync("Dairy"), "Dairy")
+        self.assertEqual(w.label, "Dairy")
+        self.assertTrue(Path(w.db_path).name.startswith("dairy"))
+        self.assertEqual(w.header_db_label.text(), "Dairy")
+        self.assertEqual(w.db_combo.currentText(), "Dairy")
+        self.assertEqual(w.search_entry.text(), "")
+        self.assertEqual(w.db.get(UPC_B)["title"], "Dairy Row")
+        self.assertEqual(w._reopen_db_after_sync("dairy"), "Dairy")
+        self.assertEqual(w._reopen_db_after_sync("No Such Aisle"), "Default")
+        self.assertEqual(w.db.get(UPC_A)["title"], "Default Row")
+        self.assertEqual(w._reopen_db_after_sync(), "Default")
+        # sync blocked for a role without canSyncWrite (manager default)
+        mona = wf_identity("manager", "mona", "Mona Manager")
+        wm = self.make_window(workflow_client=FakeWorkflowClient(mona, True),
+                              cloud_api=FakeCloud())
+        wm.clear_log()
+        self.assertIsNone(wm._open_sync_data_ui())
+        self.assertIn("sync data blocked", wm.log_text())
+
+
+# ── Live Mode / LiveInventoryDB (wave 1) ──────────────────────────────
+class TestLiveMode(QtInventoryCase):
+    @staticmethod
+    def cloud_row(upc, title="Cloud Item", qty=5, rev=3, **extra):
+        row = {
+            "upc": upc, "title": title, "brand": "Cloud Brand",
+            "vendor": "Cloud Vendor", "category": "Beverages", "size": "1 L",
+            "srp": 2.0, "cost": 1.0, "shelf_stock": qty, "back_stock": 0,
+            "quantity_on_hand": qty, "lookup_status": "found", "rev": rev,
+            "updated_by": "desk",
+        }
+        row.update(extra)
+        return row
+
+    def default_export(self):
+        return {
+            "databases": [{"slug": "default", "label": "Default"}],
+            "products": [
+                dict({"db_slug": "default"},
+                     **self.cloud_row(UPC_A, "Cloud Item", 5, rev=3)),
+                dict({"db_slug": "default"},
+                     **self.cloud_row(UPC_B, "Cloud Two", 2, rev=1)),
+            ],
+            "categories": ["Beverages", "Dairy"],
+        }
+
+    def live_setup(self, cloud=None, seed_local=True):
+        cloud = cloud or FakeCloud()
+        cloud.export_data = self.default_export()
+        w = self.make_window(cloud_api=cloud)
+        if seed_local:
+            self.seed_found(w, UPC_C, title="Local Only", qty=7)
+            w.refresh_list()
+        self.assertTrue(w._toggle_live_mode())
+        return w, cloud
+
+    def test_live_toggle_on_mirror_indicator_buttons_and_off_restore(self):
+        cloud = FakeCloud()
+        cloud.export_data = self.default_export()
+        w = self.make_window(cloud_api=cloud)
+        self.seed_found(w, UPC_C, title="Local Only", qty=7)
+        w.refresh_list()
+        local_reg = w.registry
+        local_path = Path(w.db_path)
+        agent = FakeCloudAgent()
+        w.cloud_agent = agent
+
+        self.assertTrue(w._toggle_live_mode())
+        self.assertTrue(w.live_mode)
+        self.assertIs(w._local_registry, local_reg)
+        self.assertIsNot(w.registry, local_reg)
+        self.assertEqual(Path(w.registry.base_dir), self.dbdir / "live-mirror")
+        self.assertIs(w._live_registry, w.registry)
+        self.assertIsNotNone(w._live_cfg)
+        self.assertIsInstance(w.db, LiveInventoryDB)
+        self.assertEqual(Path(w.db_path).parent, self.dbdir / "live-mirror")
+        self.assertEqual(w.label, "Default")
+        self.assertEqual(w.live_btn.text(), "Live Mode: ON")
+        self.assertIn("LIVE MODE", w.windowTitle())
+        self.assertIn("Live Mode ON —", w.log_text())
+        # export -> mirror setup call
+        self.assertEqual(cloud.live_calls[0][0], "export")
+        self.assertEqual(len(cloud.refresh_calls), 1)
+        self.assertIs(cloud.refresh_calls[0]["registry"], w.registry)
+        self.assertIsNotNone(cloud.refresh_calls[0]["export"])
+        self.assertEqual(agent.pause_calls, [((), {})])
+        # buttons disabled in Live Mode except the Live Mode toggle itself
+        for btn in (w.new_db_btn, w.edit_db_btn, w.sync_btn, w.add_cat_btn):
+            self.assertFalse(btn.isEnabled(), btn.text())
+        self.assertTrue(w.live_btn.isEnabled())
+        self.assertTrue(w.scan_entry.isEnabled())
+        self.assertTrue(w._live_refresh_timer.isActive())
+        # mirror contains cloud rows and not the local-only row
+        self.assertEqual(w.db.get(UPC_A)["title"], "Cloud Item")
+        self.assertEqual(w.db.get(UPC_A)["quantity_on_hand"], 5)
+        self.assertEqual(w.db.get(UPC_B)["title"], "Cloud Two")
+        self.assertIsNone(w.db.get(UPC_C))
+        w.refresh_list()
+        self.assertEqual(w.model.rowCount(), 2)
+        # local database file was never modified by Live Mode
+        local_db = idb.InventoryDB(str(local_path))
+        try:
+            self.assertEqual(local_db.get(UPC_C)["title"], "Local Only")
+            self.assertEqual(local_db.get(UPC_C)["quantity_on_hand"], 7)
+            self.assertIsNone(local_db.get(UPC_A))
+        finally:
+            local_db.close()
+
+        # toggle off restores local registry + DB + controls + title
+        w.clear_log()
+        self.assertTrue(w._toggle_live_mode())
+        self.assertFalse(w.live_mode)
+        self.assertIs(w.registry, local_reg)
+        self.assertNotIsInstance(w.db, LiveInventoryDB)
+        self.assertEqual(Path(w.db_path), local_path)
+        self.assertEqual(w.db.get(UPC_C)["quantity_on_hand"], 7)
+        self.assertIsNone(w.db.get(UPC_A))
+        self.assertEqual(w.live_btn.text(), "Live Mode")
+        self.assertNotIn("LIVE MODE", w.windowTitle())
+        self.assertFalse(w._live_refresh_timer.isActive())
+        for btn in (w.new_db_btn, w.edit_db_btn, w.sync_btn, w.add_cat_btn,
+                    w.live_btn):
+            self.assertTrue(btn.isEnabled(), btn.text())
+        self.assertIn("Live Mode OFF —", w.log_text())
+        self.assertEqual(agent.resume_calls, [((), {})])
+
+    def test_live_toggle_requires_configured_cloud_and_reports_setup_errors(self):
+        cloud = FakeCloud(url="", token="")
+        w = self.make_window(cloud_api=cloud)
+        local_reg = w.registry
+        self.assertFalse(w._toggle_live_mode())
+        self.assertFalse(w.live_mode)
+        self.assertIs(w.registry, local_reg)
+        self.assertIn("Live Mode needs cloud settings — open Sync Data, enter the "
+                      "URL + token, then try again.", w.log_text())
+        self.assertEqual(cloud.config_paths, [w.cloud_config_path])
+        self.assertEqual(cloud.live_calls, [])
+
+        cloud2 = FakeCloud()
+        cloud2.export_error = RuntimeError("cloud down")
+        w2 = self.make_window(cloud_api=cloud2)
+        self.assertFalse(w2._toggle_live_mode())
+        self.assertFalse(w2.live_mode)
+        self.assertIn("Live Mode could not reach the cloud database: cloud down",
+                      w2.log_text())
+        self.assertEqual(cloud2.live_calls[0][0], "export")
+
+        cloud3 = FakeCloud()
+        cloud3.refresh_error = RuntimeError("mirror broke")
+        w3 = self.make_window(cloud_api=cloud3)
+        local3 = w3.registry
+        self.assertFalse(w3._toggle_live_mode())
+        self.assertFalse(w3.live_mode)
+        self.assertIs(w3.registry, local3)
+        self.assertIn("Live Mode mirror setup failed: mirror broke", w3.log_text())
+
+    def test_live_process_scan_success_audit_ignored_and_new_audit(self):
+        cloud = FakeCloud()
+        w, cloud = self.live_setup(cloud)
+        new_row = self.cloud_row(UPC_D, "Cloud Scanned", 1, rev=1)
+        cloud.live_responses.append({
+            "product": new_row, "audit": {"added": False},
+            "lookup": {"queued": False}})
+        w.clear_log()
+        w.process_scan(UPC_D)
+        call = cloud.live_calls[-1]
+        self.assertEqual(call["method"], "POST")
+        self.assertEqual(call["path"], "/api/inventory/scan")
+        self.assertEqual(call["timeout"], 20)
+        payload = call["payload"]
+        self.assertEqual(payload["db"], "default")
+        self.assertEqual(payload["upc"], UPC_D)
+        self.assertEqual(payload["quantity_delta"], 1)
+        self.assertIs(payload["audit"], False)
+        self.assertTrue(payload["op_id"].startswith("scan_"))
+        self.assertEqual(payload["base_rev"], 0)
+        self.assertNotIn("force", payload)
+        self.assertEqual(w.db.get(UPC_D)["title"], "Cloud Scanned")
+        self.assertEqual(w.db.get(UPC_D)["quantity_on_hand"], 1)
+        w.refresh_list()
+        self.assertEqual(w.model.rowCount(), 3)
+        self.assertIn(f"{UPC_D}  Cloud Scanned  [live qty 1]", w.log_text())
+
+        # Audit catalog: existing local mirror item is ignored without a cloud call
+        w.audit_mode = True
+        before = len(cloud.live_calls)
+        w.clear_log()
+        w.process_scan(UPC_A)
+        self.assertEqual(len(cloud.live_calls), before)
+        self.assertIn(f"{UPC_A}: already in Default — audit catalog ignored "
+                      f"(qty unchanged: 5)", w.log_text())
+        self.assertIn(UPC_A, w._audit_marks_for()["scanned"])
+        self.assertEqual(w.db.get(UPC_A)["quantity_on_hand"], 5)
+
+        # Audit catalog: new UPC -> cloud add; stale-mirror "ignored" response
+        response_row = self.cloud_row(UPC_E, "Stale Cloud", 4, rev=2)
+        cloud.live_responses.append({
+            "product": response_row, "audit": {"ignored": True}})
+        w.clear_log()
+        w.process_scan(UPC_E)
+        self.assertIs(cloud.live_calls[-1]["payload"]["audit"], True)
+        self.assertIn(f"{UPC_E}: live audit — already in Default "
+                      "(ignored, qty unchanged)", w.log_text())
+        self.assertEqual(w.db.get(UPC_E)["title"], "Stale Cloud")
+
+        cloud.live_responses.append({
+            "product": self.cloud_row(UPC_F, "Audit New", 2, rev=0),
+            "audit": {"added": True, "forced": False},
+            "lookup": {"queued": True}})
+        w.clear_log()
+        w.process_scan(UPC_F)
+        self.assertIn("Live audit: new UPC added —", w.log_text())
+        self.assertIn(f"{UPC_F}  Audit New  [live qty 2] · lookup queued",
+                      w.log_text())
+        self.assertIn(UPC_F, w._audit_marks_for()["new"])
+        self.assertEqual(w.db.get(UPC_F)["title"], "Audit New")
+        self.assertTrue(w._live_refresh_timer.isActive())
+
+    def test_live_scan_conflict_keep_force_and_error(self):
+        cloud = FakeCloud()
+        w, cloud = self.live_setup(cloud)
+        conflict_data = {
+            "message": "Changed elsewhere",
+            "conflict": {"current_rev": 4, "updated_by": "Other Desk"},
+            "product": self.cloud_row(UPC_A, "Other Edit", 9, rev=4),
+        }
+        cloud.live_responses = [FakeCloudConflictError(conflict_data)]
+        w._live_show_conflict = lambda data: "keep"
+        w.clear_log()
+        w.process_scan(UPC_A)
+        self.assertIn(f"{UPC_A}: conflict — kept existing/conflicting data from "
+                      "Other Desk; scan not applied", w.log_text())
+        self.assertEqual(w.db.get(UPC_A)["title"], "Other Edit")
+        self.assertEqual(w.db.get(UPC_A)["quantity_on_hand"], 9)
+
+        cloud.live_responses = [
+            FakeCloudConflictError({"message": "Changed",
+                                    "conflict": {"current_rev": 4,
+                                                 "updated_by": "Other Desk"}}),
+            {"product": self.cloud_row(UPC_A, "Forced Scan", 10, rev=5)},
+        ]
+        w._live_show_conflict = lambda data: "force"
+        w.clear_log()
+        before = len(cloud.live_calls)
+        w.process_scan(UPC_A)
+        self.assertEqual(len(cloud.live_calls), before + 2)
+        retry = cloud.live_calls[before + 1]["payload"]
+        self.assertIs(retry["force"], True)
+        self.assertEqual(retry["base_rev"], 4)
+        self.assertEqual(retry["upc"], UPC_A)
+        self.assertIn(f"{UPC_A}: conflict — forcing live add/edit (rev 4)",
+                      w.log_text())
+        self.assertEqual(w.db.get(UPC_A)["title"], "Forced Scan")
+        self.assertEqual(w.db.get(UPC_A)["quantity_on_hand"], 10)
+        self.assertIn(f"{UPC_A}  Forced Scan  [live qty 10]", w.log_text())
+
+        cloud.live_responses = [FakeCloudSyncError("server down")]
+        w.clear_log()
+        w.process_scan(UPC_A)
+        self.assertIn(f"Live Mode scan failed for {UPC_A}: server down — not saved!",
+                      w.log_text())
+        self.assertEqual(w.db.get(UPC_A)["title"], "Forced Scan")
+        self.assertEqual(w.db.get(UPC_A)["quantity_on_hand"], 10)
+
+    def test_live_update_set_quantity_notices_and_sync_error(self):
+        cloud = FakeCloud()
+        w, cloud = self.live_setup(cloud)
+        cloud.live_responses.append({
+            "product": self.cloud_row(UPC_A, "Live Edited", 5, rev=4,
+                                      updated_by="desk"),
+            "notices": [{"label": "brand", "field": "brand",
+                         "updated_by": "Other Desk"}],
+        })
+        result = w.db.update_fields(UPC_A, {"title": "Live Edited"})
+        call = cloud.live_calls[-1]
+        self.assertEqual(call["method"], "PATCH")
+        self.assertEqual(call["path"],
+                         f"/api/inventory/products/{UPC_A}?db=default")
+        self.assertEqual(call["timeout"], 20)
+        payload = call["payload"]
+        self.assertEqual(payload["title"], "Live Edited")
+        self.assertTrue(payload["op_id"].startswith("edit_"))
+        self.assertEqual(payload["base_rev"], 3)
+        self.assertEqual(payload["base_fields"], {"title": "Cloud Item"})
+        self.assertNotIn("force", payload)
+        self.assertEqual(result["title"], "Live Edited")
+        self.assertEqual(w.db.get(UPC_A)["title"], "Live Edited")
+        self.assertEqual(w.db.get(UPC_A)["rev"], 4)
+        self.assertIn(f"{UPC_A}: live edit saved (by desk) · also changed elsewhere: "
+                      "brand by Other Desk", w.log_text())
+
+        cloud.live_responses.append({
+            "product": self.cloud_row(UPC_A, "Live Edited", 9, rev=5)})
+        w.db.set_quantity(UPC_A, 9)
+        payload = cloud.live_calls[-1]["payload"]
+        self.assertEqual(payload["quantity_on_hand"], 9)
+        self.assertEqual(payload["base_rev"], 4)
+        self.assertEqual(payload["base_fields"], {"quantity_on_hand": 5})
+        self.assertEqual(w.db.get(UPC_A)["quantity_on_hand"], 9)
+
+        cloud.live_responses = [FakeCloudSyncError("offline")]
+        w.clear_log()
+        row = w.db.update_fields(UPC_A, {"title": "Nope"})
+        self.assertIn(f"Live Mode edit failed for {UPC_A}: offline", w.log_text())
+        self.assertEqual(row["title"], "Live Edited")
+        self.assertEqual(w.db.get(UPC_A)["title"], "Live Edited")
+        self.assertEqual(cloud.live_calls[-1]["payload"]["base_rev"], 5)
+
+    def test_live_update_conflict_keep_safe_all_force_and_retry_error(self):
+        cloud = FakeCloud()
+        w, cloud = self.live_setup(cloud)
+        conflict_data = {
+            "message": "Changed",
+            "conflict": {"current_rev": 4, "updated_by": "Other Desk"},
+            "product": self.cloud_row(UPC_A, "Their Title", 5, rev=4),
+            "conflicts": [{"field": "title", "label": "title",
+                           "base_value": "Other Title",
+                           "current_value": "Their Title",
+                           "updated_by": "Other Desk"}],
+        }
+        # keep: conflicting title kept, safe brand saved via retry PATCH
+        cloud.live_responses = [
+            FakeCloudConflictError(conflict_data),
+            {"product": self.cloud_row(UPC_A, "Their Title", 5, rev=5,
+                                       brand="My Brand")},
+        ]
+        w._live_show_conflict = lambda data: "keep"
+        w.clear_log()
+        before = len(cloud.live_calls)
+        row = w._live_update_fields(UPC_A, {"title": "Mine", "brand": "My Brand"})
+        self.assertEqual(len(cloud.live_calls), before + 2)
+        first = cloud.live_calls[before]["payload"]
+        self.assertEqual(first["title"], "Mine")
+        self.assertEqual(first["brand"], "My Brand")
+        self.assertEqual(first["base_rev"], 3)
+        self.assertEqual(first["base_fields"],
+                         {"title": "Cloud Item", "brand": "Cloud Brand"})
+        retry = cloud.live_calls[before + 1]["payload"]
+        self.assertEqual(retry["brand"], "My Brand")
+        self.assertEqual(retry["base_rev"], 4)
+        self.assertTrue(retry["op_id"].startswith("edit_"))
+        self.assertNotIn("title", retry)
+        self.assertEqual(row["title"], "Their Title")
+        self.assertEqual(row["brand"], "My Brand")
+        self.assertEqual(w.db.get(UPC_A)["title"], "Their Title")
+        self.assertEqual(w.db.get(UPC_A)["brand"], "My Brand")
+        self.assertIn(f"Live Mode: {UPC_A} — kept existing title (changed by Other "
+                      "Desk); saved other fields", w.log_text())
+
+        # keep all-conflicting: only cloud product is mirrored, no retry PATCH
+        cloud.live_responses = [FakeCloudConflictError({
+            "message": "Changed",
+            "conflict": {"current_rev": 6, "updated_by": "Other Desk"},
+            "product": self.cloud_row(UPC_A, "Another Title", 5, rev=6),
+            "conflicts": [{"field": "title", "label": "title",
+                           "base_value": "Mine", "current_value": "Another Title",
+                           "updated_by": "Other Desk"}],
+        })]
+        w.clear_log()
+        before = len(cloud.live_calls)
+        row = w._live_update_fields(UPC_A, {"title": "Mine"})
+        self.assertEqual(len(cloud.live_calls), before + 1)
+        self.assertEqual(row["title"], "Another Title")
+        self.assertEqual(w.db.get(UPC_A)["title"], "Another Title")
+        self.assertIn(f"Live Mode: kept existing title for {UPC_A} "
+                      "(changed by Other Desk)", w.log_text())
+
+        # keep with no conflicts list: cloud product replaced local
+        cloud.live_responses = [FakeCloudConflictError({
+            "message": "Changed",
+            "conflict": {"current_rev": 7, "updated_by": "Other Desk"},
+            "product": self.cloud_row(UPC_A, "No List Title", 5, rev=7),
+        })]
+        w.clear_log()
+        before = len(cloud.live_calls)
+        row = w._live_update_fields(UPC_A, {"title": "Mine"})
+        self.assertEqual(len(cloud.live_calls), before + 1)
+        self.assertEqual(row["title"], "No List Title")
+        self.assertEqual(w.db.get(UPC_A)["title"], "No List Title")
+        self.assertIn(f"Live Mode: kept existing data for {UPC_A} "
+                      "(changed by Other Desk)", w.log_text())
+
+        # safe retry fails with CloudSyncError -> "other fields not saved"
+        cloud.live_responses = [
+            FakeCloudConflictError({
+                "message": "Changed",
+                "conflict": {"current_rev": 8, "updated_by": "Other Desk"},
+                "product": self.cloud_row(UPC_A, "Cloud Winner", 5, rev=8),
+                "conflicts": [{"field": "title", "label": "title",
+                               "base_value": "Mine",
+                               "current_value": "Cloud Winner",
+                               "updated_by": "Other Desk"}],
+            }),
+            FakeCloudSyncError("retry failed"),
+        ]
+        w._live_show_conflict = lambda data: "keep"
+        w.clear_log()
+        row = w._live_update_fields(UPC_A, {"title": "Mine", "brand": "Brand X"})
+        self.assertEqual(row["title"], "Cloud Winner")
+        self.assertEqual(w.db.get(UPC_A)["title"], "Cloud Winner")
+        self.assertIn("other fields not saved: retry failed", w.log_text())
+
+        # force: retries with force=True + current_rev and logs [forced]
+        cloud.live_responses = [
+            FakeCloudConflictError({
+                "message": "Changed",
+                "conflict": {"current_rev": 9, "updated_by": "Other Desk"},
+                "product": self.cloud_row(UPC_A, "Conflict Prod", 5, rev=9),
+            }),
+            {"product": self.cloud_row(UPC_A, "Forced Title", 5, rev=10)},
+        ]
+        w._live_show_conflict = lambda data: "force"
+        w.clear_log()
+        before = len(cloud.live_calls)
+        row = w._live_update_fields(UPC_A, {"title": "Forced Title"})
+        self.assertEqual(len(cloud.live_calls), before + 2)
+        forced = cloud.live_calls[before + 1]["payload"]
+        self.assertIs(forced["force"], True)
+        self.assertEqual(forced["base_rev"], 9)
+        self.assertEqual(forced["title"], "Forced Title")
+        self.assertNotIn("base_fields", forced)
+        self.assertEqual(row["title"], "Forced Title")
+        self.assertEqual(w.db.get(UPC_A)["title"], "Forced Title")
+        self.assertIn(f"{UPC_A}: live edit saved (by desk) [forced]", w.log_text())
+
+    def test_live_delete_conflict_keep_force_success_and_error(self):
+        cloud = FakeCloud()
+        w, cloud = self.live_setup(cloud)
+        # keep cancels delete and mirrors the other device's product
+        cloud.live_responses = [FakeCloudConflictError({
+            "message": "Changed",
+            "conflict": {"current_rev": 4, "updated_by": "Other Desk"},
+            "product": self.cloud_row(UPC_A, "Other Title", 7, rev=4),
+        })]
+        w._live_show_conflict = lambda data: "keep"
+        w.clear_log()
+        before = len(cloud.live_calls)
+        self.assertFalse(w.db.delete(UPC_A))
+        self.assertEqual(len(cloud.live_calls), before + 1)
+        call = cloud.live_calls[before]
+        self.assertEqual(call["method"], "DELETE")
+        self.assertEqual(call["path"],
+                         f"/api/inventory/products/{UPC_A}?db=default")
+        self.assertEqual(call["payload"]["db"], "default")
+        self.assertTrue(call["payload"]["op_id"].startswith("del_"))
+        self.assertEqual(call["payload"]["base_rev"], 3)
+        self.assertIn(f"Live Mode: delete cancelled for {UPC_A} — kept existing data",
+                      w.log_text())
+        self.assertEqual(w.db.get(UPC_A)["title"], "Other Title")
+        self.assertEqual(w.db.get(UPC_A)["quantity_on_hand"], 7)
+
+        # force retries with force=True + current_rev, deletes mirror row
+        cloud.live_responses = [
+            FakeCloudConflictError({"message": "Changed",
+                                    "conflict": {"current_rev": 9,
+                                                 "updated_by": "Other Desk"}}),
+            {},
+        ]
+        w._live_show_conflict = lambda data: "force"
+        w.clear_log()
+        before = len(cloud.live_calls)
+        self.assertTrue(w.db.delete(UPC_A))
+        self.assertEqual(len(cloud.live_calls), before + 2)
+        forced = cloud.live_calls[before + 1]["payload"]
+        self.assertIs(forced["force"], True)
+        self.assertEqual(forced["base_rev"], 9)
+        self.assertIn(f"{UPC_A}: deleted live (cloud) [forced]", w.log_text())
+        self.assertIsNone(w.db.get(UPC_A))
+
+        # sync error leaves row intact
+        cloud.live_responses = [FakeCloudSyncError("offline")]
+        w.clear_log()
+        self.assertFalse(w.db.delete(UPC_B))
+        self.assertIn(f"Live Mode delete failed for {UPC_B}: offline", w.log_text())
+        self.assertIsNotNone(w.db.get(UPC_B))
+
+        # success deletes cloud + mirror
+        cloud.live_responses = [{}]
+        w.clear_log()
+        before = len(cloud.live_calls)
+        self.assertTrue(w.db.delete(UPC_B))
+        self.assertEqual(len(cloud.live_calls), before + 1)
+        call = cloud.live_calls[before]
+        self.assertEqual(call["method"], "DELETE")
+        self.assertEqual(call["payload"]["base_rev"], 1)
+        self.assertNotIn("force", call["payload"])
+        self.assertIn(f"{UPC_B}: deleted live (cloud)", w.log_text())
+        self.assertIsNone(w.db.get(UPC_B))
+
+    def test_live_relookup_refresh_code_and_refresh_polling(self):
+        cloud = FakeCloud()
+        w, cloud = self.live_setup(cloud)
+        cloud.live_responses = [{
+            "product": self.cloud_row(UPC_A, "Relooked", 5, rev=4),
+            "lookup": {"found": True, "source": "testdb"}}]
+        w.clear_log()
+        data = w._live_relookup(UPC_A)
+        call = cloud.live_calls[-1]
+        self.assertEqual(call["method"], "POST")
+        self.assertEqual(call["path"], "/api/inventory/relookup")
+        self.assertEqual(call["timeout"], 30)
+        self.assertEqual(call["payload"]["db"], "default")
+        self.assertEqual(call["payload"]["upc"], UPC_A)
+        self.assertTrue(call["payload"]["op_id"].startswith("relookup_"))
+        self.assertIsNotNone(data)
+        self.assertIn(f"{UPC_A}: live re-lookup found via testdb", w.log_text())
+        self.assertEqual(w.db.get(UPC_A)["title"], "Relooked")
+
+        cloud.live_responses = [{
+            "product": self.cloud_row(UPC_A, "Relooked", 5, rev=4),
+            "lookup": {"found": False}}]
+        w.clear_log()
+        w._live_relookup(UPC_A)
+        self.assertIn(f"{UPC_A}: live re-lookup found no new match", w.log_text())
+
+        cloud.live_responses = [FakeCloudSyncError("offline")]
+        w.clear_log()
+        self.assertIsNone(w._live_relookup(UPC_A))
+        self.assertIn(f"{UPC_A}: live re-lookup failed: offline", w.log_text())
+
+        # refresh_code + _refresh_selected live branches use the cloud relookup
+        cloud.live_responses = [{
+            "product": self.cloud_row(UPC_A, "Relooked 2", 6, rev=5),
+            "lookup": {"found": True, "source": "chain"}}]
+        w.clear_log()
+        row = w.refresh_code(UPC_A)
+        self.assertEqual(row["title"], "Relooked 2")
+        self.assertEqual(row["quantity_on_hand"], 6)
+        self.assertIn(f"{UPC_A}: live re-lookup found via chain", w.log_text())
+
+        w.refresh_list()
+        w.select_row(UPC_A)
+        cloud.live_responses = [{
+            "product": self.cloud_row(UPC_A, "Relooked 3", 7, rev=6),
+            "lookup": {"found": True, "source": "chain"}}]
+        before = len(cloud.live_calls)
+        self.assertEqual(w._refresh_selected(), 1)
+        self.assertEqual(len(cloud.live_calls), before + 1)
+        self.assertEqual(cloud.live_calls[-1]["path"], "/api/inventory/relookup")
+        self.assertEqual(w.db.get(UPC_A)["title"], "Relooked 3")
+
+        # polling refresh: live_refresh_mirror result + log + timer reschedule
+        cloud.refresh_impl = lambda registry, cfg, export: {
+            "changed": 4, "databases": 2}
+        w.clear_log()
+        before = len(cloud.refresh_calls)
+        result = w._start_live_refresh()
+        self.assertEqual(result, {"changed": 4, "databases": 2})
+        self.assertEqual(len(cloud.refresh_calls), before + 1)
+        self.assertIs(cloud.refresh_calls[-1]["registry"], w._live_registry)
+        self.assertIs(cloud.refresh_calls[-1]["cfg"], w._live_cfg)
+        self.assertIn("Live refresh: 4 cloud row(s) synced (2 databases)",
+                      w.log_text())
+        self.assertTrue(w._live_refresh_timer.isActive())
+
+        # a resolving conflict / modal pauses polling (no refresh call)
+        w._live_resolving = True
+        before = len(cloud.refresh_calls)
+        self.assertIsNone(w._start_live_refresh())
+        self.assertEqual(len(cloud.refresh_calls), before)
+        w._live_resolving = False
+        self.assertTrue(w._live_refresh_timer.isActive())
+
+        cloud.refresh_error = RuntimeError("refresh boom")
+        w.clear_log()
+        before = len(cloud.refresh_calls)
+        self.assertIsNone(w._start_live_refresh())
+        self.assertEqual(len(cloud.refresh_calls), before + 1)
+        self.assertIn("Live refresh failed: refresh boom", w.log_text())
+        self.assertTrue(w._live_refresh_timer.isActive())
+
+    def test_live_pending_exit_block_agent_stop_and_close_leaves_local_intact(self):
+        cloud = FakeCloud()
+        w, cloud = self.live_setup(cloud)
+        w._live_pending = 2
+        w.clear_log()
+        self.assertFalse(w._toggle_live_mode())
+        self.assertTrue(w.live_mode)
+        self.assertIn("Live Mode: 2 live scan(s) still queued — wait for them to "
+                      "finish before exiting.", w.log_text())
+        w._live_pending = 0
+        self.assertTrue(w._toggle_live_mode())
+        self.assertFalse(w.live_mode)
+
+        cloud2 = FakeCloud()
+        cloud2.export_data = self.default_export()
+        close_dir = self.tmp / "live-close-dbs"
+        w2 = self.make_window(databases_dir=close_dir, cloud_api=cloud2)
+        self.seed_found(w2, UPC_C, title="Local Only", qty=7)
+        w2.refresh_list()
+        agent = FakeCloudAgent()
+        w2.cloud_agent = agent
+        self.assertTrue(w2._toggle_live_mode())
+        self.assertTrue(w2._live_refresh_timer.isActive())
+        w2.prepare_close()
+        self.assertFalse(w2._live_refresh_timer.isActive())
+        self.assertTrue(w2._db_closed)
+        self.assertEqual(agent.stop_calls, [((), {"timeout": 1.5})])
+        local_db = idb.InventoryDB(str(close_dir / "default.db"))
+        try:
+            self.assertEqual(local_db.get(UPC_C)["quantity_on_hand"], 7)
+            self.assertIsNone(local_db.get(UPC_A))
+        finally:
+            local_db.close()
+
+    def test_live_conflict_dialog_contents_and_choices(self):
+        data = {
+            "message": "Changed on another device",
+            "product": {"title": "Milk", "upc": UPC_A, "quantity_on_hand": 7},
+            "conflict": {"updated_by": "Other Desk", "expected_rev": 2,
+                         "current_rev": 4},
+            "conflicts": [{"field": "title", "label": "title",
+                           "base_value": "Mine", "current_value": "Theirs",
+                           "updated_by": "Other Desk"}],
+        }
+        dlg = LiveConflictDialog(None, data)
+        self.assertEqual(dlg.windowTitle(), "Item changed elsewhere")
+        self.assertEqual(dlg.choice, "keep")
+        self.assertEqual(dlg.message_label.text(), "Changed on another device")
+        bits = dlg.bits_label.text()
+        self.assertIn("Milk", bits)
+        self.assertIn(f"UPC {UPC_A}", bits)
+        self.assertIn("current qty 7", bits)
+        self.assertIn("last changed by Other Desk", bits)
+        self.assertIn("rev 2 → 4", bits)
+        self.assertIsNotNone(dlg.conflicts_label)
+        self.assertIn("• title: yours “Mine” · theirs “Theirs” · Other Desk",
+                      dlg.conflicts_label.text())
+        self.assertEqual(dlg.keep_btn.text(), "Keep existing data")
+        self.assertEqual(dlg.force_btn.text(), "Force this add/edit")
+        dlg.force_btn.click()
+        self.assertEqual(dlg.choice, "force")
+        self.assertTrue(dlg._closed)
+
+        dlg2 = LiveConflictDialog(None, {})
+        self.assertEqual(dlg2.message_label.text(),
+                         "This item was changed on another device.")
+        self.assertEqual(dlg2.bits_label.text(), "")
+        self.assertIsNone(dlg2.conflicts_label)
+        dlg2.keep_btn.click()
+        self.assertEqual(dlg2.choice, "keep")
+        self.assertTrue(dlg2._closed)
+
+        dlg3 = LiveConflictDialog(None, data)
+        dlg3.reject()
+        self.assertEqual(dlg3.choice, "keep")
+        self.assertTrue(dlg3._closed)
+        dlg4 = LiveConflictDialog(None, data)
+        dlg4.close()
+        self.assertEqual(dlg4.choice, "keep")
+        self.assertTrue(dlg4._closed)
 
 
 if __name__ == "__main__":

@@ -90,8 +90,59 @@ defaults writes to the real upstream DBs.
 - Header `Backups…` button opens the ledger for the current barcode databases
   folder; Amend tab's `Backups…` opens the ledger beside the targeted CoPOS DB.
 - Activity log (timestamped, clearable) mirrors the upstream Tk log messages.
-- CLI: `--barcode-dir`, `--mapping-path`, `--store-path`, `--copos-db`,
-  `--data-dir` (see `app.build_parser()` / `app.resolve_paths()`).
+- CLI: `--barcode-dir`, `--mapping-path` (alias `--mapping`), `--store-path`
+  (alias `--store`), `--copos-db`, `--data-dir` (see `app.build_parser()` /
+  `app.resolve_paths()`).
+
+## Parity audit vs upstream `copos-bridge/bridge_app.py`
+
+Systematic tab/control/button/method audit against the Tk `BridgeApp` and
+`BackupsDialog` (2026-12-23).  Every upstream tab control, button, checkbox,
+column and action exists in the Qt port (labels verified by the feature-map
+test), with these results:
+
+- **Export tab** — DB file / Folder / Sim DB / Reload source pickers, mapping
+  file Browse + JSON reload, database scope checkboxes shared with Import,
+  mapping table + double-click `MappingDialog` (code/description/department/
+  random weight/margin, persisted), Auto-map new, Reset auto codes, converted
+  preview (400-row cap), Preview conversion, Generate (prefix + output folder),
+  Save ZIP; Add files to import is a port-level convenience.  With no override
+  keys the upstream `translator.export_files` runs verbatim.
+- **Import tab** — source pickers Folder / DB file / Barcode DBs / Reload;
+  Add files / Remove selected / Clear with upstream `.xls` rejection, missing
+  file skip and duplicate suppression; `.xlsx`/`.xlsm` are labelled and parsed
+  as `items`; target database dropdown (mirrors upstream reload rules, and
+  switches to disabled `copos-sim` for a CoPOS-backend catalog); overwrite /
+  overwrite-quantities / create-new checkboxes (off by default; new-item
+  confirmation on Apply); field checkbox grid + Vendors/Costs/Prices/All
+  presets; plan signature invalidation; preview/apply, backups on apply,
+  counts compare/apply.  Upstream `build_import_plan`/`apply_import_plan`/
+  `compare_counts`/`apply_counts` are called with the same arguments.
+- **XLSX import parity fix** — upstream `bridge_app.preview_import` classifies
+  every staged file with `copos_formats.detect_kind`, which reads the binary
+  workbook as text and returns `"unknown"` for `.xlsx`, so the upstream GUI's
+  `parse_copos_items_xlsx_file` branch is unreachable there (its own
+  `add_import_files` labels workbooks `items`).  The port forces
+  `"items"` for `.xlsx`/`.xlsm` in `preview_import` so workbooks genuinely
+  preview/apply; per-file parse errors are logged as
+  `ERROR importing <file>: ...` instead of escaping the slot.  All other file
+  kinds still go through upstream `detect_kind`/`import_any_file` unchanged.
+- **Amend tab** — target DB (DB file / Sim DB / Backups), source file (Choose
+  file; parsed-file info line + error log), field-group checkboxes (stock off
+  by default), allow-new checkbox, acknowledgement gate + Apply enablement,
+  preview (old → new, 600-row cap, upstream counts), confirmation dialog,
+  apply with `BackupLedger` snapshot (`amend.apply_copos_amend`), graceful
+  disable when `copos_amend` is unavailable; `_choose_amend_file` keeps the
+  previous file when the dialog is cancelled.
+- **Backups dialog** — lists `import`/`pre-restore` snapshots, restore by id
+  or selection (confirmation gate + safety snapshot + `reload_export_preview`),
+  delete (snapshot dir removed, history retained), prune keep-20, refresh,
+  Close; the header `Backups…` uses the barcode databases folder while Amend's
+  `Backups…` uses the target CoPOS DB directory, as upstream.
+- **Dialogs & pickers** — double-clicking the mapping table opens the editor;
+  all browse/choose/cancel paths are exercised through patched `QFileDialog`
+  methods, and the CLI accepts the upstream `--mapping` / `--store` flag names
+  alongside the port's `--mapping-path` / `--store-path`.
 
 ## Upstream modules reused (read-only)
 
@@ -111,7 +162,7 @@ Local support modules: `qt_logic.py` (imports + overrides + demo-copy helpers),
 `BackupsDialog`), `export_tab.py`, `import_tab.py`, `amend_tab.py`, `app.py`
 (main window + CLI).
 
-## Gaps / stubs
+## Gaps / stubs / deliberate deviations
 
 - No cloud/Worker path (the upstream Tk app's web counterpart is out of scope;
   this port is desktop-local only, with zero network calls).
@@ -119,11 +170,18 @@ Local support modules: `qt_logic.py` (imports + overrides + demo-copy helpers),
   `suiteqt` light theme.
 - `copos_amend.py` is local untracked WIP upstream; the Amend tab intentionally
   disables itself when that module cannot be imported (covered by a test).
-- XLSX import relies on upstream `copos_xlsx`/`translator.parse_copos_items_xlsx_file`
-  and is wired but not exercised by a synthetic workbook test here.
-- Category mapping `vendor`/`cost`/`price` overrides are a port-level extra
-  stored in the mapping JSON (upstream ignores those keys); unset means
-  byte-identical upstream export output.
+- XLSX import uses the upstream `copos_xlsx` reader and now parses/plans/applies
+  workbooks in the GUI (preview/apply parity with a synthetic stdlib-built
+  `.xlsx` fixture).  Note: upstream `detect_kind` still reports `.xlsx` as
+  `unknown`; the port works around it only in the import tab (upstream repo
+  untouched).  A malformed workbook logs an error and does not abort the rest.
+- Port-level extras beyond upstream Tk: category mapping `vendor`/`cost`/`price`
+  overrides in the mapping JSON (upstream ignores those keys; unset means
+  byte-identical upstream export output), the export-prefix field, output
+  folder picker, "Add files to import", per-file staging removal helpers, and
+  the shared `data/` demo copy instead of writing to the upstream repo folder.
+- No upstream capability was found missing: every `BridgeApp`/`BackupsDialog`
+  method, button, checkbox, picker and modal action has a Qt counterpart.
 
 ## Tests
 
@@ -132,18 +190,22 @@ cd pyside6-conversion
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s apps/copos_bridge/tests -v
 ```
 
-Result at time of writing: **26 tests, 26 passed, 0 failed / 0 skipped**
-(offscreen Qt platform).  Tests use temporary directories with synthetic
-SQLite databases and synthetic CoPOS files only; no real store data is read or
-copied.  Coverage includes: offscreen UI smoke of all tabs/controls, export
-preview + generation byte-parity against direct `translator.export_files`,
-prefix/ZIP/add-files-to-import, mapping entry editing (dialog + programmatic +
-bounds) and auto-map/reset, database scope changes (preview, generation, plan
-invalidation, target dropdown), import file add/remove/kind detection, field
-selection presets/validation, import preview/apply parity with direct upstream
-plan + backups + new-item/overwrite/overwrite-qty guards, counts compare/apply
-parity, amend preview/apply parity against direct `copos_amend` calls (two DBs),
-acknowledgement/cancel/no-change/new-item guards, movement + sale files,
-backups dialog list/restore/delete/prune/confirm gating (import + amend
-snapshots), graceful module-unavailable behavior, CLI defaults/overrides,
+Result: **34 tests, 34 passed, 0 failed / 0 skipped** (offscreen Qt platform).
+Tests use temporary directories with synthetic SQLite databases and synthetic
+CoPOS files only (999-prefixed synthetic GTINs in new fixtures); no real store
+data is read or copied.  Coverage includes: offscreen UI smoke of all tabs/
+controls and a button-label feature map vs upstream, export preview + generation
+byte-parity against direct `translator.export_files`, prefix/ZIP/
+add-files-to-import, mapping entry editing (dialog + double-click + programmatic
++ bounds) and auto-map/reset, database scope changes (preview, generation, plan
+invalidation, target dropdown, CoPOS-backend source disabling the target combo),
+import file add/remove/kind detection, field selection presets/validation,
+import preview/apply parity with direct upstream plan + backups + new-item/
+overwrite/overwrite-qty guards, **synthetic stdlib-built `.xlsx` workbook import
+(parse → preview → plan parity → apply, plus malformed-workbook error guard)**,
+counts compare/apply parity, amend preview/apply parity against direct
+`copos_amend` calls (two DBs), acknowledgement/cancel/no-change/new-item guards,
+movement + sale files, all patched browse/picker/cancel flows, backups dialog
+list/restore/delete/prune/confirm gating (import + amend snapshots), graceful
+module-unavailable behavior, CLI defaults/overrides/upstream flag aliases,
 SQLite-backup demo helpers, and no-write guards on every preview path.

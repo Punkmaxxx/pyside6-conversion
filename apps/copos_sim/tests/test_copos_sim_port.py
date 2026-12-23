@@ -33,7 +33,8 @@ for _p in (str(APP_DIR), str(REPO_ROOT)):
 
 from PySide6.QtCore import QEvent, Qt
 from PySide6.QtGui import QKeyEvent
-from PySide6.QtWidgets import QApplication, QLabel, QPlainTextEdit
+from PySide6.QtWidgets import QApplication, QFileDialog, QLabel, QPlainTextEdit, QPushButton
+from unittest.mock import patch
 
 import app as copos_app
 from app import CoposMainWindow, ITEM_FORM_FIELDS
@@ -1148,17 +1149,30 @@ class ReportTests(PortTestCase):
         self.assertIn("SALES", expected["recap"])
         self.assertIn("NET SALES LESS RETURNS", expected["recap"])
         self.assertEqual(win.generate_report("bogus"), "Unknown report: bogus\n")
-        # date entries passed by the Generate button/helper
-        win.show_reports("recap", date_from="2026-12-01", date_to="2026-12-31")
-        self.assertEqual(win.report_from_edit.text(), "2026-12-01")
-        self.assertEqual(win.report_to_edit.text(), "2026-12-31")
+        # date entries passed to show_reports seed the initial render only
+        win.show_reports("recap", date_from="2026-01-01", date_to="2026-01-31")
+        self.assertEqual(win.report_from_edit.text(), "2026-01-01")
+        self.assertEqual(win.report_to_edit.text(), "2026-01-31")
         self.assertEqual(win.report_text.toPlainText(), win.db.sales_recap_text(
-            date_from="2026-12-01", date_to="2026-12-31"))
-        win.report_from_edit.setText("2026-12-15")
-        win.report_to_edit.setText("2026-12-15")
-        dated = win._generate_from_entries()
-        self.assertEqual(dated, win.db.sales_recap_text(date_from="2026-12-15", date_to="2026-12-15"))
-        self.assertIn("Transactions : 1", dated)
+            date_from="2026-01-01", date_to="2026-01-31"))
+        self.assertIn("Transactions : 0", win.report_text.toPlainText())
+        # upstream Tk's Generate buttons ignore the From/Thru entries
+        win.report_from_edit.setText("2026-12-31")
+        win.report_to_edit.setText("2026-12-31")
+        dict(win.choice_buttons)["Generate"].click()
+        undated = win.db.sales_recap_text(date_from=None, date_to=None)
+        self.assertEqual(win.report_text.toPlainText(), undated)
+        self.assertIn("Transactions : 1", undated)
+        self.assertNotEqual(undated, win.db.sales_recap_text(
+            date_from="2026-12-31", date_to="2026-12-31"))
+        # the date-row [Generate] button ignores the entries too
+        gen_btns = [b for b in win.content.findChildren(QPushButton)
+                    if b.text() == "[Generate]"]
+        self.assertEqual(len(gen_btns), 1)
+        win.report_from_edit.setText("2026-01-01")
+        win.report_to_edit.setText("2026-01-31")
+        gen_btns[0].click()
+        self.assertEqual(win.report_text.toPlainText(), undated)
         # report switch button click keeps navigation working (empty report names)
         for code in ("3.1", "3.2", "3.4", "3.7", "6.5", "8.10.2"):
             win.show_main_menu()
@@ -1354,12 +1368,17 @@ class HelpAndCliTests(PortTestCase):
         self.assertTrue(win.go_back())
         self.assertEqual(win.screen, "main_menu")
         win.show_database_menu()
-        win.execute_menu_command("4.7")
+        # 4.7 is a clickable option line in Tk (numeric dispatch does not resolve it)
+        dict(win.menu_option_buttons)["4.7"].click()
         self.assertEqual(win.screen, "help")
         self.assertIn("Units of Sale", win.header_center.text())
         self.assertIn("CoPOS units of sale", " ".join(label_texts(win)))
         self.assertTrue(win.go_back())
         self.assertEqual(win.screen, "main_menu")
+        win.show_database_menu()
+        self.assertFalse(win.execute_menu_command("4.7"))
+        self.assertEqual(win.screen, "database_menu")
+        self.assertIn("Invalid option: 4.7", win.status_text)
 
     def test_cli_parser_defaults_and_today_validation(self):
         args = copos_app.parse_args([])
@@ -1387,6 +1406,250 @@ class HelpAndCliTests(PortTestCase):
                          Path(copos_app.HERE) / "data" / "copos-sim.db")
         self.assertEqual(os.path.basename(default_app_db_dir().rstrip(os.sep)), "databases")
         self.assertFalse(os.path.exists(Path(copos_app.DEFAULT_DB_PATH)))
+
+
+class TkParityFeatureMapTests(PortTestCase):
+    """Feature-map tests cross-checked against upstream ``copos-sim/sim_app.py``."""
+
+    UPSTREAM_MAIN_DISPATCH = [
+        "0", "1", "1.1", "2", "3", "3.1", "3.2", "3.4", "3.7", "4", "4.1", "4.2", "4.6",
+        "5", "6", "6.1", "6.1.1", "6.1.2", "6.1.3", "6.5", "6.8", "6.9", "7", "8", "8.1",
+        "8.2", "8.9", "8.10.1", "8.10.7", "8.10.2", "9", "9.1", "9.1.1", "9.8", "9.8.1",
+        "10", "10.6", "10.6.1", "10.6.2", "10.7", "10.8.1", "10.9", "11", "12",
+        "logout", "exit", "quit",
+    ]
+    UPSTREAM_SUBMENU_DISPATCH = {
+        "show_database_menu": ["4.1", "4.2", "4.6", "4", "0", "back"],
+        "show_inventory_menu": ["6.1", "6.1.1", "6.1.2", "6.1.3", "6.2", "6.2.1", "6.5",
+                                "6.8", "6.9", "6", "0"],
+        "show_pricing_menu": ["8.1", "8.2", "8.9", "8.10.1", "8.10.7", "8.10.2", "8", "0"],
+        "show_system_menu": ["9.1", "9.1.1", "9.8.1", "9.8.3", "9.10.6", "9", "0"],
+        "show_other_menu": ["10.6.1", "10.6", "10.6.2", "10.7", "10.8.1", "10.9", "10", "0"],
+    }
+    UPSTREAM_OPTION_LABELS = {
+        "show_main_menu": [
+            "*1) Register", "*2) Receivables (IOUs)", "*3) Reports/Labels/Graphs",
+            "*4) Database", "*5) Special Orders", "*6) Inventory/Item", "*7) Membership",
+            "*8) Pricing/Margin", "*9) System Maintenance", "*10) Other/Custom/Controller",
+            "*11) Help and Resources", " 12) LOG OUT",
+        ],
+        "show_database_menu": [
+            "*4.1) ITEM  — add / edit / query / merge / delete",
+            "*4.2) ITEM CATEGORY  — add / edit / merge / delete",
+            "*4.6) IN-STORE LOCATION  — locations file",
+            " 4.7) Units of Sale (EA / LBS / …)",
+        ],
+        "show_inventory_menu": [
+            "*6.1.1) PERIODIC — ENTER MANY COUNTS",
+            "*6.1.2) PERIODIC — ENTER SINGLE COUNTS",
+            "*6.1.3) PERIODIC — EXPORT COUNT (INYYYYMM.TXT)",
+            " 6.2.1) LOCATION — ASSIGN LOCATIONS",
+            " 6.5) INVENTORY VALUATION / STATUS",
+            " 6.8) EXPORT ITEMS (ITEMS001.TXT)",
+            " 6.9) REPLACE TEXT IN ITEMS",
+            " 6.10) INACTIVATE ITEMS",
+        ],
+        "show_pricing_menu": [
+            "*8.1) ITEM PRICES — cost / margin / SRP",
+            "*8.2) SALE PRICES — sale price and date window",
+            "*8.9) PROCESS FILES — price change / sale files",
+            " 8.10.1) INQUIRIES — ITEM PRICES",
+            " 8.10.2) INQUIRIES — ITEMS ON SALE",
+            " 8.10.7) INQUIRIES — ITEMS MISSING COST",
+        ],
+        "show_system_menu": [
+            "*9.1) CONFIGURATION — EDIT CONSTANTS",
+            "*9.8.1) DATABASE — BACKUP / RESTORE (backup)",
+            " 9.8.3) DATABASE — DISK USAGE",
+            " 9.10.6) HIDDEN OPTIONS — ITEM COUNT",
+        ],
+        "show_other_menu": [
+            "*10.6.1) FILE IMPORT — CoPOS exports / templates",
+            "*10.6.2) FILE EXPORT — CoPOS-compatible files",
+            "*10.8.1) CALCULATORS — MARGIN / MARKUP",
+            "*10.9) DEPARTMENT LIST",
+        ],
+    }
+    UPSTREAM_SCREEN_BARS = {
+        "show_register": ["Ring Item", "Tender Cash", "Tender Card", "Return Sale",
+                          "Price Check", "Void Last", "Clear Sale", "BACK"],
+        "show_items": ["Add", "Edit", "Delete", "Merge", "Back", "Main Menu"],
+        "show_item_editor": ["Save", "Save & Continue", "Cancel", "Back", "Main Menu"],
+        "show_merge_items": ["Merge", "Cancel", "Main Menu"],
+        "show_categories": ["Add", "Edit", "Delete", "Merge", "Refresh", "Back", "Main Menu"],
+        "show_category_editor": ["Save", "Cancel", "Main Menu"],
+        "show_merge_categories": ["Merge", "Cancel", "Main Menu"],
+        "show_locations": ["Save Location", "Delete Selected", "Refresh", "Back", "Main Menu"],
+        "show_inventory": ["Enter Count", "Export Count", "Refresh", "Back", "Main Menu"],
+        "show_pricing": ["Price File", "Sale File", "Back", "Main Menu"],
+        "show_price_editor": ["Save Pricing", "Load Item", "Back", "Main Menu"],
+        "show_replace_text": ["Replace", "Back", "Main Menu"],
+        "show_import": ["Import File", "Back", "Main Menu"],
+        "show_export": ["Export File", "Back", "Main Menu"],
+        "show_reports": ["Generate", "Back", "Main Menu"],
+        "show_constants": ["Save Constants", "Back", "Main Menu"],
+        "show_calculator": ["Calculate", "Back", "Main Menu"],
+        "show_help": ["Back", "Main Menu"],
+    }
+
+    def bar_labels(self, win):
+        return [text for text, _btn in win.choice_buttons]
+
+    def test_upstream_menu_numbers_aliases_and_option_labels(self):
+        win = self.make_window("menus1.db")
+        win.show_main_menu()
+        self.assertTrue(set(self.UPSTREAM_MAIN_DISPATCH).issubset(win._menu_dispatch))
+        # every upstream main-menu command (except the four close aliases) resolves
+        for code in self.UPSTREAM_MAIN_DISPATCH:
+            if code in ("12", "logout", "exit", "quit"):
+                continue
+            win.show_main_menu()
+            self.assertTrue(win.execute_menu_command(code), code)
+        # close aliases dispatch to _on_close
+        closed: list[bool] = []
+        win._on_close = lambda: closed.append(True)
+        for code in ("12", "logout", "exit", "quit"):
+            win.show_main_menu()
+            self.assertTrue(win.execute_menu_command(code), code)
+        self.assertEqual(closed, [True, True, True, True])
+        # submenu dispatch tables: every upstream key resolves
+        win = self.make_window("menus2.db")
+        for method, codes in self.UPSTREAM_SUBMENU_DISPATCH.items():
+            for code in codes:
+                getattr(win, method)()
+                if code == "9.8.1":
+                    # 9.8.1 opens the backup save dialog; stub the handler
+                    hits: list[bool] = []
+                    win.backup_clicked = lambda: hits.append(True)
+                    win.show_system_menu()
+                    self.assertIn("9.8.1", win._menu_dispatch)
+                    self.assertTrue(win.execute_menu_command(code), f"{method}:{code}")
+                    self.assertEqual(hits, [True])
+                    continue
+                self.assertTrue(win.execute_menu_command(code), f"{method}:{code}")
+        # option-line labels match upstream (and stay clickable, incl. 4.7)
+        win = self.make_window("menus3.db")
+        for method, expected in self.UPSTREAM_OPTION_LABELS.items():
+            getattr(win, method)()
+            labels = [btn.text() for _key, btn in win.menu_option_buttons]
+            self.assertEqual(labels, expected, method)
+        # numeric option paths that Tk does not resolve
+        win.show_database_menu()
+        self.assertFalse(win.execute_menu_command("4.7"))
+        self.assertIn("Invalid option: 4.7", win.status_text)
+
+    def test_choice_bar_persists_on_menus_like_tk(self):
+        win = self.make_window()
+        self.assertEqual(win.choice_buttons, [])   # Tk's initial shell has an empty bar
+        win.show_register()
+        register_bar = self.bar_labels(win)
+        win.show_main_menu()
+        self.assertEqual(win.screen, "main_menu")
+        self.assertEqual(self.bar_labels(win), register_bar)
+        # retained bar button from a destroyed screen must not raise
+        QApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        dict(win.choice_buttons)["Ring Item"].click()
+        self.assertEqual(win.screen, "main_menu")
+        self.assertIn("previous screen", win.status_text)
+        # scope page bar also persists when returning to the main menu
+        win.show_database_menu()
+        dict(win.menu_option_buttons)["4.7"].click()
+        scope_bar = self.bar_labels(win)
+        self.assertEqual(scope_bar, ["BACK", "MAIN MENU"])
+        win.go_back()
+        self.assertEqual(self.bar_labels(win), scope_bar)
+        # menu-to-menu navigation leaves the last screen bar untouched
+        win.show_register()
+        win.show_database_menu()
+        self.assertEqual(self.bar_labels(win), register_bar)
+
+    def test_screen_choice_bars_match_upstream(self):
+        win = self.make_window()
+        for method, expected in self.UPSTREAM_SCREEN_BARS.items():
+            getattr(win, method)()
+            self.assertEqual(self.bar_labels(win), expected, method)
+        win.show_scope("9.8.3) Database — Disk Usage", "synthetic disk usage")
+        self.assertEqual(self.bar_labels(win), ["BACK", "MAIN MENU"])
+
+    def test_double_click_edits_items_and_categories(self):
+        win = self.make_window()
+        win.show_items()
+        idx = win.items_model.index_of_key(ALPHA)
+        win.items_table.selectRow(idx)
+        win.items_table.doubleClicked.emit(win.items_model.index(idx, 0))
+        self.assertEqual(win.screen, "item_editor")
+        self.assertEqual(win._item_editor_code, ALPHA)
+        self.assertEqual(win.item_edits["description"].text(), "Test Alpha")
+        # double-click with no selected row -> status hint, stays on list
+        win.show_items()
+        win.items_table.clearSelection()
+        win.items_table.setCurrentIndex(win.items_model.index(-1, -1))
+        win.items_table.doubleClicked.emit(win.items_model.index(0, 0))
+        self.assertEqual(win.screen, "items")
+        self.assertIn("Select an item row first", win.status_text)
+        win.show_categories()
+        idx = win.cats_model.index_of_key("CAT1")
+        win.cats_table.selectRow(idx)
+        win.cats_table.doubleClicked.emit(win.cats_model.index(idx, 0))
+        self.assertEqual(win.screen, "category_editor")
+        self.assertEqual(win._category_editor_code, "CAT1")
+        self.assertEqual(win.category_edits["description"].text(), "Test Category")
+
+    def test_f5_f6_f10_are_label_only_like_tk(self):
+        # upstream sim_app.py binds only Escape, Return/KP_Enter, menu labels
+        # (Button-1) and items/categories Double-1 — no F5/F6/F10 shortcut.
+        win = self.make_window()
+        win.show_items()
+        before_status = win.status_text
+        for key in (Qt.Key.Key_F5, Qt.Key.Key_F6, Qt.Key.Key_F10):
+            win.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, key, Qt.KeyboardModifier.NoModifier))
+            self.assertEqual(win.screen, "items")
+            self.assertEqual(win.status_text, before_status)
+        # F10 in the main header still leaves the current screen alone
+        win.show_main_menu()
+        win.keyPressEvent(QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_F10,
+                                    Qt.KeyboardModifier.NoModifier))
+        self.assertEqual(win.screen, "main_menu")
+
+    def test_price_editor_save_uses_typed_code_like_tk(self):
+        win = self.make_window()
+        win.show_price_editor()
+        self.assertIsNone(win._price_code)
+        win.price_code_edit.setText(ALPHA)
+        win.price_cost_edit.setText("1.20")
+        win.price_srp_edit.setText("2.00")
+        first = win.save_price_form()
+        self.assertEqual(first["code"], ALPHA)
+        # upstream save does not pin _price_code when no Load happened
+        self.assertIsNone(win._price_code)
+        self.assertAlmostEqual(win.db.get_item(ALPHA)["unit_srp"], 2.0)
+        # retarget simply by editing the Item Code entry
+        win.price_code_edit.setText(BETA)
+        win.price_cost_edit.setText("1.70")
+        win.price_srp_edit.setText("3.25")
+        second = win.save_price_form()
+        self.assertEqual(second["code"], BETA)
+        self.assertAlmostEqual(win.db.get_item(BETA)["unit_srp"], 3.25)
+        self.assertAlmostEqual(win.db.get_item(ALPHA)["unit_srp"], 2.0)
+        # an explicit Load pins _price_code; changing the entry no longer retargets
+        win.show_price_editor(ALPHA)
+        self.assertEqual(win._price_code, ALPHA)
+        win.price_code_edit.setText(BETA)
+        win.price_srp_edit.setText("2.75")
+        third = win.save_price_form()
+        self.assertEqual(third["code"], ALPHA)
+        self.assertAlmostEqual(win.db.get_item(ALPHA)["unit_srp"], 2.75)
+
+    def test_backup_clicked_uses_tk_default_filename_and_cancel(self):
+        win = self.make_window()
+        target = self.path("bk-test.db")
+        with patch.object(QFileDialog, "getSaveFileName", return_value=(target, "")) as mock_dlg:
+            out = win.backup_clicked()
+            self.assertEqual(os.path.abspath(out), os.path.abspath(target))
+            self.assertEqual(mock_dlg.call_args[0][2], "ITEMS001-backup.db")
+        with patch.object(QFileDialog, "getSaveFileName", return_value=("", "")) as mock_dlg:
+            self.assertIsNone(win.backup_clicked())
+            self.assertEqual(mock_dlg.call_args[0][2], "ITEMS001-backup.db")
 
 
 class SortingHelperTests(unittest.TestCase):

@@ -20,7 +20,9 @@ import argparse
 import csv
 import json
 import sys
+import threading
 import time
+from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
 
@@ -52,7 +54,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from tracker_bridge import ip, sd, sm, ss
+from tracker_bridge import TRACKER_DIR, ip, sd, sm, ss, wc
 
 from dialogs import (
     EntryDetailsDialog,
@@ -75,6 +77,7 @@ from models import (
 )
 from suiteqt.scan import ScannerBurstFilter
 from suiteqt.theme import PAL, apply_theme
+from suiteqt.workflow_ui import open_workflow_window
 
 
 class SpoilageMainWindow(QMainWindow):
@@ -82,7 +85,8 @@ class SpoilageMainWindow(QMainWindow):
 
     def __init__(self, store_path=None, reference_dir=None, parity: bool = True,
                  deeplink: dict | None = None, mail_config_path=None,
-                 sync_config_path=None):
+                 sync_config_path=None, workflow_session_path=None,
+                 auto_timer: bool = True):
         super().__init__()
         self.store = sd.SpoilageStore(store_path)
         self.catalog = sd.ReferenceCatalog(reference_dir)
@@ -91,15 +95,42 @@ class SpoilageMainWindow(QMainWindow):
                                  else HERE / "data" / "spoilage-mail.json")
         self.sync_config_path = (Path(sync_config_path) if sync_config_path
                                  else HERE / "data" / "spoilage-sync.json")
+        self.workflow_session_path = (Path(workflow_session_path)
+                                      if workflow_session_path
+                                      else HERE / "data" / "workflow-session.json")
         self._workers: list = []
         self._email_busy = False
         self._sync_busy = False
+        self._shutting_down = False
+        self._last_email_attempt = 0.0
+        self._last_sync_attempt = 0.0
+        self._last_cloud_pull_attempt = 0.0
+        self._sync_fail_logged = False
+        self._auto_timer_enabled = bool(auto_timer)
+        self._tick_timer = None
         # injectable for tests (real upstream helpers by default)
         self._email_send = sm.send_report_email
         self._cloud_sync_fn = ss.cloud_sync_now
         self._github_sync_fn = ss.sync_now
         self._load_mail_config = lambda: sm.load_mail_config(path=self.mail_config_path)
         self._load_sync_config = lambda: ss.load_sync_config(path=self.sync_config_path)
+        self._fetch_report_settings_cloud = lambda config=None, timeout=10: (
+            ss.fetch_report_settings_cloud(config=config, timeout=timeout))
+        self._save_report_settings_cloud = lambda emails, send_time, frequency, config=None, timeout=10: (
+            ss.save_report_settings_cloud(emails, send_time, frequency,
+                                          config=config, timeout=timeout))
+        self._mark_report_sent_cloud = lambda config=None, timeout=8: (
+            ss.mark_report_sent_cloud(config=config, timeout=timeout))
+
+        self.workflow_client = wc.WorkflowClient(repo_dir=TRACKER_DIR,
+                                                 state_path=self.workflow_session_path)
+        self.workflow_window = None
+        self.workflow_identity = None
+        try:
+            self.workflow_client._load_state()
+            self.workflow_identity = self.workflow_client.identity
+        except Exception:
+            self.workflow_identity = None
 
         self._buf: list[str] = []
         self._times: list[float] = []
@@ -118,6 +149,7 @@ class SpoilageMainWindow(QMainWindow):
 
         self._build_ui()
         self._refresh_source_choices()
+        self._apply_workflow_permissions()
         self.refresh_list()
 
         self.key_filter = ScannerBurstFilter(
@@ -137,12 +169,15 @@ class SpoilageMainWindow(QMainWindow):
         for err in self.catalog.errors:
             self._log(f"Reference warning: {err}")
         self._log(f"Store: {self.store.path}")
+        self._log_config_state()
         self._log("Scan a UPC/EAN to log an expiration date and incoming stock.")
         self._log(
             "PySide6 port: data layer + stock parity reuse the shipping "
             "spoilage_db / inventory_parity / spoilage_mail / spoilage_sync modules; "
-            "email + sync use the local config paths above; workflow stays Tk-only.")
+            "email + sync use the local config paths above.")
         self._log(f"Mail config: {self.mail_config_path}  ·  Sync config: {self.sync_config_path}")
+        if self._auto_timer_enabled:
+            self._schedule_background_tick()
 
         if deeplink:
             QTimer.singleShot(250, lambda: self.open_inventory_check_deeplink(
@@ -184,12 +219,16 @@ class SpoilageMainWindow(QMainWindow):
         self.red_flag_label = QLabel("")
         self.red_flag_label.setObjectName("redFlag")
         self.red_flag_label.setAlignment(Qt.AlignmentFlag.AlignRight)
+        self.workflow_badge = QLabel("")
+        self.workflow_badge.setObjectName("muted")
+        self.workflow_badge.setAlignment(Qt.AlignmentFlag.AlignRight)
         self.workflow_btn = QPushButton("Workflow…")
-        self.workflow_btn.setToolTip("Workflow client is not part of this prototype")
-        self.workflow_btn.setEnabled(False)
+        self.workflow_btn.setToolTip("Open the shared workflow window (login, inbox, tasks, permissions)")
         self.workflow_btn.setFixedWidth(120)
+        self.workflow_btn.clicked.connect(self._open_workflow_ui)
         right.addWidget(self.stats_label, alignment=Qt.AlignmentFlag.AlignRight)
         right.addWidget(self.red_flag_label, alignment=Qt.AlignmentFlag.AlignRight)
+        right.addWidget(self.workflow_badge, alignment=Qt.AlignmentFlag.AlignRight)
         right.addWidget(self.workflow_btn, alignment=Qt.AlignmentFlag.AlignRight)
         hl.addLayout(right)
         outer.addWidget(header)
@@ -356,6 +395,98 @@ class SpoilageMainWindow(QMainWindow):
 
         self._update_action_buttons()
 
+    # ── workflow identity / permissions ──────────────────────────────
+    def _workflow_perm(self, key: str, default: bool = True) -> bool:
+        ident = getattr(self, "workflow_identity", None)
+        if not ident:
+            return default
+        perms = ident.get("permissions") or {}
+        if key in perms:
+            return bool(perms.get(key))
+        role = str((ident.get("user") or {}).get("role") or "readonly")
+        if key in ("canManageDatabases", "canAddCategory", "canSyncWrite", "canManageUsers",
+                   "canManageRecipients", "canSendReportEmail", "canAuditStock"):
+            return role == "admin"
+        if key in ("canDeleteSpoilage",):
+            return role in ("admin", "manager")
+        if key in ("canWriteSpoilage", "canAmendInventory", "canWriteInventory"):
+            return role in ("admin", "manager", "staff")
+        if key in ("canRead", "canExport", "canAuditCatalog"):
+            return True
+        return default
+
+    def _workflow_write_ok(self, action: str = "") -> bool:
+        if not getattr(self, "workflow_identity", None):
+            return True
+        if self._workflow_perm("canWriteSpoilage", True):
+            return True
+        who = wc.display_name_from_identity(self.workflow_identity) or "Workflow user"
+        self._log(
+            f"Workflow: {who} is read-only on this account — "
+            f"{action or 'this action'} is disabled.")
+        return False
+
+    def _workflow_control_allowed(self, key: str) -> bool:
+        ident = getattr(self, "workflow_identity", None)
+        if not ident:
+            return True
+        can_write = self._workflow_perm("canWriteSpoilage", True)
+        if not self._workflow_perm(key, True):
+            return False
+        return can_write or key in ("canSendReportEmail", "canManageRecipients",
+                                    "canSyncWrite", "canDeleteSpoilage", "canAuditStock")
+
+    def _apply_workflow_permissions(self) -> None:
+        ident = getattr(self, "workflow_identity", None)
+        can_write = bool(not ident or self._workflow_perm("canWriteSpoilage", True))
+        for attr, key in (("scan_edit", "canWriteSpoilage"), ("enter_btn", "canWriteSpoilage"),
+                          ("edit_btn", "canWriteSpoilage"), ("throw_btn", "canWriteSpoilage"),
+                          ("undo_btn", "canWriteSpoilage"), ("delete_btn", "canDeleteSpoilage"),
+                          ("email_btn", "canSendReportEmail"),
+                          ("recipients_btn", "canManageRecipients"),
+                          ("sync_btn", "canSyncWrite"), ("audit_btn", "canAuditStock")):
+            widget = getattr(self, attr, None)
+            if widget is None:
+                continue
+            widget.setEnabled(self._workflow_control_allowed(key))
+        if hasattr(self, "mode_combo"):
+            self.mode_combo.setEnabled(can_write)
+        if hasattr(self, "_update_action_buttons"):
+            self._update_action_buttons()
+        if ident:
+            user = ident.get("user") or {}
+            name = (wc.display_name_from_identity(ident)
+                    or wc.username_from_identity(ident) or "User")
+            role_key = str(user.get("role") or "readonly")
+            role = wc.ROLE_LABELS.get(role_key, role_key)
+            signed_in = bool(getattr(self.workflow_client, "signed_in", False))
+            suffix = "" if signed_in else " · last-known identity"
+            self.workflow_badge.setText(f"Workflow: {name} ({role}){suffix}")
+            self._refresh_source_choices()
+        else:
+            self.workflow_badge.setText("")
+            self._refresh_source_choices()
+
+    def _open_workflow_ui(self) -> None:
+        win = self.workflow_window
+        if win is not None:
+            try:
+                if win.isVisible():
+                    win.raise_()
+                    win.activateWindow()
+                    win.refresh_all()
+                    return
+            except Exception:
+                pass
+        self.workflow_window = open_workflow_window(
+            self, client=self.workflow_client, on_identity=self._on_workflow_identity,
+            app_name="Spoilage Tracker")
+
+    def _on_workflow_identity(self, identity) -> None:
+        self.workflow_identity = identity
+        self._apply_workflow_permissions()
+        self.refresh_list()
+
     # ── logging / stats ──────────────────────────────────────────────
     def _log(self, msg: str) -> None:
         line = f"[{datetime.now().strftime('%H:%M:%S')}] {msg}"
@@ -374,6 +505,15 @@ class SpoilageMainWindow(QMainWindow):
     # ── reference databases / filtering / table ──────────────────────
     def _refresh_source_choices(self) -> None:
         labels = list(self.catalog.labels)
+        ident = getattr(self, "workflow_identity", None)
+        if ident:
+            allowed = [lbl for lbl in labels
+                       if wc.access_for_label(ident, lbl) != "none"]
+            if ident.get("aisles_restricted") or (ident.get("user") or {}).get("role") == "readonly":
+                labels = allowed + [lbl for lbl in labels
+                                    if lbl not in allowed and not ident.get("aisles_restricted")]
+            elif allowed:
+                labels = allowed
         values = ["All databases"] + labels
         current = self.source_combo.currentText() or "All databases"
         self.source_combo.blockSignals(True)
@@ -393,6 +533,12 @@ class SpoilageMainWindow(QMainWindow):
         source_filter = None if source in ("", "All databases") else source
         rows = sd.build_entries(self.store, self.catalog, today=date.today(),
                                 source_db=source_filter)
+        ident = getattr(self, "workflow_identity", None)
+        if ident and ident.get("aisles_restricted") and source_filter is None:
+            allowed_set = {lbl for lbl in self.catalog.labels
+                           if wc.access_for_label(ident, lbl) != "none"}
+            rows = [r for r in rows
+                    if not r.get("source_db") or r.get("source_db") in allowed_set]
         query = self.search_edit.text() if hasattr(self, "search_edit") else ""
         rows = sd.filter_entries(rows, query)
         rows = sd.group_entries(rows)
@@ -502,9 +648,14 @@ class SpoilageMainWindow(QMainWindow):
 
     def _update_action_buttons(self) -> None:
         has_group = self.current_group is not None
-        for btn in (self.edit_btn, self.details_btn, self.delete_btn,
-                    self.throw_btn, self.audit_btn):
-            btn.setEnabled(has_group)
+        edit_ok = self._workflow_control_allowed("canWriteSpoilage")
+        delete_ok = self._workflow_control_allowed("canDeleteSpoilage")
+        audit_ok = self._workflow_control_allowed("canAuditStock")
+        self.edit_btn.setEnabled(has_group and edit_ok)
+        self.details_btn.setEnabled(has_group)
+        self.delete_btn.setEnabled(has_group and delete_ok)
+        self.throw_btn.setEnabled(has_group and edit_ok)
+        self.audit_btn.setEnabled(has_group and audit_ok)
 
     # ── scanning ─────────────────────────────────────────────────────
     def _already_handled(self, code: str) -> bool:
@@ -524,6 +675,8 @@ class SpoilageMainWindow(QMainWindow):
             self._handle_code(code)
 
     def process_scan(self, code: str) -> None:
+        if not self._workflow_write_ok("scan entries"):
+            return
         code = sd.normalize_code(code)
         if not code:
             return
@@ -700,12 +853,15 @@ class SpoilageMainWindow(QMainWindow):
                     f"{saved.get('location', 'backstock')}")
             self._sync_inventory_stock(sync_upc, sync_source, log=True)
             self.refresh_list(prefer_id=saved["id"])
+            self._maybe_sync_auto()
         else:
             self._log("Expiration entry cancelled — nothing logged.")
         self.scan_edit.setFocus()
 
     # ── edit / throw away / details / delete / audit ─────────────────
     def _edit_selected(self, event=None):
+        if not self._workflow_write_ok("edit entries"):
+            return
         group = self.current_group
         if group is None:
             self._log("Select an expiration entry first (or double-click a row).")
@@ -754,11 +910,14 @@ class SpoilageMainWindow(QMainWindow):
                 product.get("source") or saved.get("source_db") or row.get("source_db") or "",
                 log=True)
             self.refresh_list(prefer_id=entry_id)
+            self._maybe_sync_auto()
         else:
             self._log("Thrown away cancelled — nothing changed.")
         self.scan_edit.setFocus()
 
     def _throw_away_selected(self):
+        if not self._workflow_write_ok("throw away units"):
+            return
         group = self.current_group
         if group is None:
             self._log("Select an expiration entry first, then mark it thrown away.")
@@ -794,18 +953,22 @@ class SpoilageMainWindow(QMainWindow):
             "size": group.get("size") or "", "source": group.get("source_db") or "",
         }
         title = product.get("title") or upc
+        ident = getattr(self, "workflow_identity", None)
+        can_write = bool(not ident or self._workflow_perm("canWriteSpoilage", True))
+        can_delete = bool(not ident or self._workflow_perm("canDeleteSpoilage", True))
 
         def on_save_note(note: str):
             ok, payload = self.save_note(upc, exp, note)
             if ok:
                 self._log(f"Note saved: {title} — expires {exp} · UPC {upc}")
+                self._maybe_sync_auto()
             return ok, payload
 
         self.modal_open = True
         try:
             dlg = EntryDetailsDialog(self, group, product=product,
                                      on_save_note=on_save_note,
-                                     can_write=True, can_delete=True)
+                                     can_write=can_write, can_delete=can_delete)
             dlg.exec()
         finally:
             self.modal_open = False
@@ -819,12 +982,16 @@ class SpoilageMainWindow(QMainWindow):
                 self._log(f"Entry #{lot_id} no longer exists.")
                 self.refresh_list()
             elif kind == "edit":
-                self._open_entry_dialog(self._product_for_row(row), entry=row)
+                if self._workflow_write_ok("edit entries"):
+                    self._open_entry_dialog(self._product_for_row(row), entry=row)
             elif kind == "throw":
-                self._throw_away_row(row)
+                if self._workflow_write_ok("throw away units"):
+                    self._throw_away_row(row)
             elif kind == "delete":
-                if self._delete_single_row(row):
-                    self.refresh_list(prefer_id=key)
+                if (self._workflow_write_ok("delete entries")
+                        and self._workflow_perm("canDeleteSpoilage", True)):
+                    if self._delete_single_row(row):
+                        self.refresh_list(prefer_id=key)
         elif note_dirty:
             self.refresh_list(prefer_id=key)
         self.scan_edit.setFocus()
@@ -849,11 +1016,15 @@ class SpoilageMainWindow(QMainWindow):
             self._sync_inventory_stock(
                 row.get("upc") or "", prod.get("source") or row.get("source_db") or "",
                 log=True)
+            self._maybe_sync_auto()
             return True
         self.refresh_list()
         return False
 
     def _delete_selected(self):
+        if (not self._workflow_write_ok("delete entries")
+                or not self._workflow_perm("canDeleteSpoilage", True)):
+            return
         group = self.current_group
         if group is None:
             self._log("Select an expiration entry to delete.")
@@ -890,9 +1061,15 @@ class SpoilageMainWindow(QMainWindow):
             self._sync_inventory_stock(
                 group.get("upc") or "",
                 prod.get("source") or group.get("source_db") or "", log=True)
+            self._maybe_sync_auto()
         self.refresh_list()
 
     def _audit_stock_selected(self):
+        if not self._workflow_write_ok("audit stock"):
+            return
+        if not self._workflow_perm("canAuditStock", True):
+            self._log("Workflow: only admin accounts can use Audit stock.")
+            return
         group = self.current_group
         if group is None:
             self._log("Select an expiration entry first, then use Audit stock.")
@@ -934,6 +1111,7 @@ class SpoilageMainWindow(QMainWindow):
             elif inv.get("error"):
                 self._log(f"Barcode Inventory stock update warning: {inv['error']}")
             self.refresh_list(prefer_id=group.get("key"))
+            self._maybe_sync_auto()
         else:
             self._log("Stock audit cancelled — nothing changed.")
         self.scan_edit.setFocus()
@@ -941,6 +1119,8 @@ class SpoilageMainWindow(QMainWindow):
     # ── inventory check wizard + audit-override deep link ────────────
     def open_inventory_check_deeplink(self, upc: str, shelf=None,
                                       backstock=None, total=None) -> None:
+        if not self._workflow_write_ok("inventory check"):
+            return
         code = sd.normalize_code(str(upc or "")) or str(upc or "").strip()
         self.catalog.reload()
         product = self.catalog.lookup(code)
@@ -968,6 +1148,8 @@ class SpoilageMainWindow(QMainWindow):
         self._open_inventory_check_dialog(product, prefill=prefill)
 
     def _open_inventory_check_dialog(self, product: dict, prefill=None):
+        if not self._workflow_write_ok("inventory check"):
+            return
         upc = product["upc"]
         stock = self.store.stock_by_location(upc)
         parity: dict = {}
@@ -1003,12 +1185,15 @@ class SpoilageMainWindow(QMainWindow):
             elif parity.get("error"):
                 self._log(f"Barcode Inventory stock update warning: {parity['error']}")
             self.refresh_list()
+            self._maybe_sync_auto()
         else:
             self._log("Inventory check cancelled — nothing changed.")
         self.scan_edit.setFocus()
 
     # ── undo history ─────────────────────────────────────────────────
     def _show_undo_history(self) -> None:
+        if not self._workflow_write_ok("undo changes"):
+            return
         self.modal_open = True
         try:
             dlg = UndoHistoryDialog(self, self.store, on_undone=self._after_undo_history)
@@ -1025,6 +1210,7 @@ class SpoilageMainWindow(QMainWindow):
                            if r.get("upc")})
             self._sync_changed_inventory_stocks(upcs, log=False)
             self.refresh_list()
+            self._maybe_sync_auto()
 
     # ── report / export / reload ─────────────────────────────────────
     def _show_report(self) -> None:
@@ -1106,6 +1292,8 @@ class SpoilageMainWindow(QMainWindow):
         return f"Cloud sync ({trigger}): up to date ({cloud_res.get('cloud_entries', 0)} entries)"
 
     def _edit_recipients(self) -> None:
+        if not self._workflow_perm("canManageRecipients", True):
+            return
         try:
             cfg = self._load_mail_config()
             current = list(cfg.to_addrs)
@@ -1114,6 +1302,29 @@ class SpoilageMainWindow(QMainWindow):
         except Exception:
             current, send_time, frequency = [], sm.DEFAULT_DAILY_TIME, sm.DEFAULT_FREQUENCY
 
+        cloud_cfg = None
+        cloud_on = False
+        try:
+            cloud_cfg = self._load_sync_config()
+            cloud_on = bool(ss.cloud_configured(cloud_cfg))
+        except Exception:
+            cloud_on = False
+        if cloud_on:
+            try:
+                info = self._fetch_report_settings_cloud(config=cloud_cfg, timeout=10)
+                if isinstance(info, dict):
+                    effective = (info.get("effective") or info.get("recipients")
+                                 or info.get("fallback") or [])
+                    if effective:
+                        current = list(effective)
+                    sch = info.get("schedule") or {}
+                    if sch.get("send_time"):
+                        send_time = str(sch["send_time"])
+                    if sch.get("frequency"):
+                        frequency = str(sch["frequency"])
+            except Exception as exc:
+                self._log(f"Could not load cloud report schedule (using local config): {exc}")
+
         def on_save(raw: str, new_time: str, new_frequency: str):
             try:
                 emails = sm.save_mail_settings(
@@ -1121,6 +1332,26 @@ class SpoilageMainWindow(QMainWindow):
                     daily_auto=True, path=str(self.mail_config_path))
             except (OSError, ValueError) as exc:
                 return False, f"Could not save recipients: {exc}"
+            if cloud_on:
+                try:
+                    res = self._save_report_settings_cloud(
+                        emails, new_time, new_frequency,
+                        config=cloud_cfg, timeout=10)
+                    if isinstance(res, dict) and res.get("schedule"):
+                        sch = res["schedule"]
+                        self._log(
+                            "Cloud report schedule saved: "
+                            f"{sm.frequency_label(sch.get('frequency'))} at "
+                            f"{sch.get('send_time')} — {len(emails)} recipient(s)")
+                    else:
+                        self._log(
+                            "Cloud report schedule saved: "
+                            f"{sm.frequency_label(new_frequency)} at "
+                            f"{new_time} — {len(emails)} recipient(s)")
+                except Exception as exc:
+                    return False, (
+                        "Saved locally, but cloud schedule update failed: "
+                        f"{exc}")
             self._log(
                 "Report recipients saved: "
                 + (", ".join(emails) if emails else "(none)")
@@ -1138,8 +1369,58 @@ class SpoilageMainWindow(QMainWindow):
             self._buf, self._times = [], []
         self.scan_edit.setFocus()
 
-    def _send_email_now(self) -> None:
-        trigger = "manual"
+    def _log_config_state(self) -> None:
+        try:
+            mcfg = self._load_mail_config()
+            if mcfg.configured:
+                freq = sm.frequency_label(getattr(mcfg, "frequency", "daily"))
+                self._log(
+                    f"Daily email: on — {freq} at {mcfg.daily_time} → "
+                    f"{', '.join(mcfg.to_addrs)} "
+                    "(cloud scheduler when connected, else local auto-check + button)")
+            else:
+                self._log("Daily email: off — create spoilage-mail.json "
+                          "(see spoilage-mail.example.json)")
+        except Exception as exc:
+            self._log(f"Daily email config error: {exc}")
+        try:
+            scfg = self._load_sync_config()
+            cloud_on = bool(ss.cloud_configured(scfg))
+            github_on = bool(scfg.configured and scfg.enabled and not scfg.problems())
+            if cloud_on:
+                web_url, _token, _actor, _device = ss.resolve_cloud(scfg)
+                target = f"D1 {web_url}"
+                if github_on:
+                    target += f" + backup {scfg.repo}"
+                self._log(f"Cloud sync: on → {target} "
+                          "(auto-push/pull when online and before exit)")
+            elif github_on:
+                self._log(f"Cloud sync: on → backup {scfg.repo} "
+                          "(auto-upload when online and before exit)")
+            else:
+                self._log("Cloud sync: off — create spoilage-sync.json "
+                          "(see spoilage-sync.example.json)")
+        except Exception as exc:
+            self._log(f"Cloud sync config error: {exc}")
+
+    def _schedule_background_tick(self) -> None:
+        if self._shutting_down or not self._auto_timer_enabled:
+            return
+        if self._tick_timer is None:
+            self._tick_timer = QTimer(self)
+            self._tick_timer.setSingleShot(True)
+            self._tick_timer.timeout.connect(self._background_tick)
+        self._tick_timer.start(15000)
+
+    def _background_tick(self) -> None:
+        if self._shutting_down:
+            return
+        self._check_scheduled_email()
+        self._maybe_sync_auto()
+        self._schedule_background_tick()
+
+    # -- email ---------------------------------------------------------
+    def _start_email_worker(self, trigger: str = "manual") -> None:
         try:
             cfg = self._load_mail_config()
         except Exception as exc:
@@ -1151,29 +1432,67 @@ class SpoilageMainWindow(QMainWindow):
                       + f" — edit Email recipients or create {self.mail_config_path}")
             return
         if self._email_busy:
-            self._log("Email is already being sent…")
+            if trigger == "manual":
+                self._log("Email is already being sent…")
             return
         self._email_busy = True
+        self._last_email_attempt = time.monotonic()
         today = date.today()
         entries = sd.expiring_entries(self.store, self.catalog, today=today,
                                       days_ahead=sd.REPORT_DAYS)
 
         def work():
-            return self._email_send(cfg, entries, today=today,
-                                    days_ahead=sd.REPORT_DAYS)
+            out = {"messages": [], "error": None}
+            send_cfg = cfg
+            cloud_cfg = None
+            cloud_on = False
+            try:
+                cloud_cfg = self._load_sync_config()
+                cloud_on = bool(ss.cloud_configured(cloud_cfg))
+            except Exception:
+                cloud_on = False
+            if cloud_on:
+                try:
+                    info = self._fetch_report_settings_cloud(config=cloud_cfg, timeout=10)
+                    if isinstance(info, dict):
+                        effective = info.get("effective") or info.get("recipients") or []
+                        if effective:
+                            send_cfg = replace(cfg, to_addrs=list(effective))
+                except Exception as exc:
+                    out["messages"].append(
+                        "Cloud recipient list unavailable, using local mail config: "
+                        f"{exc}")
+            try:
+                res = self._email_send(send_cfg, entries, today=today,
+                                       days_ahead=sd.REPORT_DAYS)
+                now_local = datetime.now()
+                try:
+                    self.store.set_meta("last_daily_email_date", today.isoformat())
+                    self.store.set_meta(
+                        "last_daily_email_at",
+                        now_local.isoformat(timespec="seconds"))
+                except Exception:
+                    pass
+                if cloud_on:
+                    try:
+                        self._mark_report_sent_cloud(config=cloud_cfg, timeout=8)
+                    except Exception:
+                        pass
+                subject = (res or {}).get("subject", "")
+                sent_to = (res or {}).get("sent_to", "")
+                out["messages"].append(
+                    f"Email sent ({trigger}): {subject} → {sent_to}")
+            except Exception as exc:
+                out["error"] = f"Email failed ({trigger}): {exc}"
+            return out
 
         def done(res):
             self._email_busy = False
-            try:
-                self.store.set_meta("last_daily_email_date", today.isoformat())
-                self.store.set_meta(
-                    "last_daily_email_at",
-                    datetime.now().isoformat(timespec="seconds"))
-            except Exception:
-                pass
-            subject = (res or {}).get("subject", "")
-            sent_to = (res or {}).get("sent_to", "")
-            self._log(f"Email sent ({trigger}): {subject} → {sent_to}")
+            res = res or {}
+            for msg in res.get("messages") or []:
+                self._log(msg)
+            if res.get("error"):
+                self._log(res["error"])
 
         def failed(message: str):
             self._email_busy = False
@@ -1181,13 +1500,94 @@ class SpoilageMainWindow(QMainWindow):
 
         start_worker(self, work, on_done=done, on_error=failed)
 
-    def _sync_now(self) -> None:
-        trigger = "manual"
+    def _send_email_now(self) -> None:
+        if not self._workflow_perm("canSendReportEmail", True):
+            return
+        self._start_email_worker(trigger="manual")
+
+    def _check_scheduled_email(self) -> None:
+        if self._email_busy:
+            return
+        try:
+            cloud_cfg = self._load_sync_config()
+            if ss.cloud_configured(cloud_cfg):
+                # The Worker cron scheduler owns daily emails when cloud sync
+                # is connected, so the desktop app never sends duplicates.
+                return
+        except Exception:
+            pass
+        try:
+            cfg = self._load_mail_config()
+        except Exception:
+            return
+        if not cfg.configured or not getattr(cfg, "daily_auto", True):
+            return
+        now = datetime.now()
+        last = (self.store.get_meta("last_daily_email_at", "") or
+                self.store.get_meta("last_daily_email_date", "") or "")
+        try:
+            due = sm.schedule_due(
+                now, cfg.daily_time,
+                getattr(cfg, "frequency", sm.DEFAULT_FREQUENCY), last)
+        except ValueError:
+            return
+        if due:
+            # Back off scheduled retries after a failure (manual send is
+            # unaffected): don't hammer the server every tick.
+            if time.monotonic() - self._last_email_attempt < 300.0:
+                return
+            freq = sm.frequency_label(getattr(cfg, "frequency", "daily"))
+            self._log(f"Scheduled email due ({freq} at {cfg.daily_time}) — "
+                      "sending report…")
+            self._start_email_worker(trigger="scheduled")
+
+    # -- cloud sync (D1 push/pull + GitHub backup) -----------------------
+    def _maybe_sync_auto(self) -> None:
+        if self._sync_busy or self._shutting_down:
+            return
         try:
             cfg = self._load_sync_config()
-        except Exception as exc:
-            self._log(f"Cloud sync not configured: {exc}")
+        except Exception:
             return
+        try:
+            cloud_on = bool(ss.cloud_configured(cfg))
+            github_on = bool(cfg.configured and cfg.enabled and not cfg.problems())
+        except Exception:
+            return
+        if not cloud_on and not github_on:
+            return
+        dirty = self.store.get_meta("dirty", "0") == "1"
+        now = time.monotonic()
+        if dirty:
+            if now - self._last_sync_attempt < 5.0:
+                return
+            self._start_sync_worker(trigger="auto", cfg=cfg)
+            return
+        if cloud_on:
+            # Periodic pull keeps the desktop table in parity with web/D1
+            # even when this device made no local changes.
+            if now - self._last_cloud_pull_attempt < 15.0:
+                return
+            self._last_cloud_pull_attempt = now
+            self._start_sync_worker(trigger="pull", cfg=cfg)
+
+    def _backup_sync_message(self, trigger: str, github_res: dict) -> str:
+        msg = (f"Backup sync ({trigger}): uploaded "
+               f"{len(github_res.get('files', []))} files to "
+               f"{github_res.get('repo', '')}")
+        if "report_count" in github_res:
+            msg += f" ({github_res.get('report_count')} expiring items)"
+        msg += f" at {github_res.get('uploaded_at', '')}"
+        return msg
+
+    def _start_sync_worker(self, trigger: str = "manual", cfg=None) -> None:
+        if cfg is None:
+            try:
+                cfg = self._load_sync_config()
+            except Exception as exc:
+                if trigger == "manual":
+                    self._log(f"Cloud sync not configured: {exc}")
+                return
         try:
             cloud_on = bool(ss.cloud_configured(cfg))
             github_problems = cfg.problems()
@@ -1195,62 +1595,192 @@ class SpoilageMainWindow(QMainWindow):
                              and getattr(cfg, "enabled", False)
                              and not github_problems)
         except Exception as exc:
-            self._log(f"Cloud sync not configured: {exc}")
+            if trigger == "manual":
+                self._log(f"Cloud sync not configured: {exc}")
             return
         if not cloud_on and not github_on:
-            self._log("Cloud sync not configured: "
-                      + ("; ".join(github_problems) if github_problems
-                         else "disabled in the sync config"))
+            if trigger == "manual":
+                self._log("Cloud sync not configured: "
+                          + ("; ".join(github_problems) if github_problems
+                             else "disabled in the sync config"))
             return
         if self._sync_busy:
-            self._log("Cloud sync is already in progress…")
+            if trigger == "manual":
+                self._log("Cloud sync is already in progress…")
             return
         self._sync_busy = True
+        self._last_sync_attempt = time.monotonic()
+        if cloud_on:
+            self._last_cloud_pull_attempt = self._last_sync_attempt
         store = self.store
         catalog = self.catalog
+        rev_before = str(store.get_meta("revision", "0") or "0")
+        was_dirty = store.get_meta("dirty", "0") == "1"
 
         def work():
             out = {"cloud": None, "cloud_err": None, "github": None,
-                   "github_err": None, "changed_upcs": []}
+                   "github_err": None, "changed_upcs": [],
+                   "cloud_changed": False, "was_dirty": was_dirty}
+            cloud_res = None
+            github_res = None
+            cloud_err = None
+            github_err = None
             if cloud_on:
                 try:
-                    out["cloud"] = self._cloud_sync_fn(config=cfg, store=store,
-                                                       catalog=catalog)
+                    cloud_res = self._cloud_sync_fn(config=cfg, store=store,
+                                                    catalog=catalog)
                 except Exception as exc:
-                    out["cloud_err"] = str(exc)
-            cloud_res = out["cloud"] or {}
-            if cloud_res.get("changed_local"):
-                out["changed_upcs"] = cloud_res.get("changed_upcs") or []
-            if github_on:
+                    cloud_err = str(exc)
+            cloud_changed = bool(
+                cloud_res and (cloud_res.get("changed_local") or
+                               any((cloud_res.get("applied") or {}).get(k)
+                                   for k in ("created", "updated", "deleted")) or
+                               cloud_res.get("deleted_sent")))
+            if cloud_res and cloud_res.get("changed_local"):
+                changed_upcs = cloud_res.get("changed_upcs") or []
+                if changed_upcs:
+                    out["changed_upcs"] = changed_upcs
+            should_backup = github_on and (
+                trigger == "manual" or was_dirty or cloud_changed)
+            if should_backup:
                 try:
-                    out["github"] = self._github_sync_fn(
+                    github_res = self._github_sync_fn(
                         config=cfg, store=store, catalog=catalog)
                 except Exception as exc:
-                    out["github_err"] = str(exc)
+                    github_err = str(exc)
+            if cloud_on and not github_on and not cloud_err:
+                # No GitHub backup configured: clear dirty once cloud push
+                # succeeded and no local write happened during the request.
+                if str(store.get_meta("revision", "0") or "0") == rev_before:
+                    store.set_meta("dirty", "0")
+            out.update({
+                "cloud": cloud_res, "cloud_err": cloud_err,
+                "github": github_res, "github_err": github_err,
+                "cloud_changed": cloud_changed,
+            })
             return out
 
         def done(res):
             self._sync_busy = False
             res = res or {}
+            cloud_res = res.get("cloud")
+            github_res = res.get("github")
+            cloud_err = res.get("cloud_err")
+            github_err = res.get("github_err")
+            cloud_changed = bool(res.get("cloud_changed"))
+            if res.get("was_dirty"):
+                was_dirty_flag = True
+            else:
+                was_dirty_flag = False
             if res.get("changed_upcs"):
                 self._sync_changed_inventory_stocks(res["changed_upcs"], log=False)
-            if res.get("cloud_err"):
-                self._log(f"Cloud sync ({trigger}) unavailable: {res['cloud_err']}")
-            elif res.get("cloud"):
-                self._log(self._sync_summary(trigger, res["cloud"]))
-            if res.get("github_err"):
-                self._log(f"Backup sync ({trigger}) unavailable: {res['github_err']}")
-            elif res.get("github"):
-                g = res["github"]
-                self._log(f"Backup sync ({trigger}): uploaded {len(g.get('files', []))} "
-                          f"files to {g.get('repo', '')} at {g.get('uploaded_at', '')}")
-            self.refresh_list()
+            if cloud_err:
+                should_log = (not self._sync_fail_logged or trigger == "manual")
+                if should_log:
+                    self._sync_fail_logged = True
+                    msg = f"Cloud sync ({trigger}) unavailable: {cloud_err}"
+                    if trigger in ("auto", "pull"):
+                        msg += " — will retry automatically when online."
+                    self._log(msg)
+                if github_res is not None:
+                    self._log(self._backup_sync_message(trigger, github_res))
+                if github_err and (not self._sync_fail_logged or trigger == "manual"):
+                    self._sync_fail_logged = True
+                    self._log(f"Backup sync ({trigger}) unavailable: {github_err}")
+            elif github_err:
+                should_log = (not self._sync_fail_logged or trigger == "manual")
+                if cloud_res is not None:
+                    msg = self._sync_summary(trigger, cloud_res)
+                    if trigger == "manual" or cloud_changed or was_dirty_flag:
+                        self._log(msg)
+                    if cloud_res.get("changed_local"):
+                        self.refresh_list()
+                if should_log:
+                    self._sync_fail_logged = True
+                    self._log(
+                        f"Backup sync ({trigger}) unavailable: {github_err} "
+                        "— D1 sync still succeeded; will retry automatically.")
+            else:
+                self._sync_fail_logged = False
+                if cloud_res is not None:
+                    msg = self._sync_summary(trigger, cloud_res)
+                    quiet = (trigger == "pull" and not cloud_changed
+                             and not cloud_res.get("conflicts")
+                             and not cloud_res.get("errors"))
+                    if trigger == "manual" or not quiet:
+                        self._log(msg)
+                    conflicts = cloud_res.get("conflicts") or []
+                    if conflicts:
+                        fields = sorted({
+                            str(c.get("label") or c.get("field"))
+                            for c in conflicts})
+                        self._log(
+                            "Cloud sync kept cloud value(s) for conflicting "
+                            "field(s): " + ", ".join(fields))
+                    if cloud_res.get("changed_local"):
+                        self.refresh_list()
+                if github_res is not None:
+                    self._log(self._backup_sync_message(trigger, github_res))
 
         def failed(message: str):
             self._sync_busy = False
             self._log(f"Cloud sync ({trigger}) unavailable: {message}")
 
         start_worker(self, work, on_done=done, on_error=failed)
+
+    def _sync_now(self) -> None:
+        if not self._workflow_perm("canSyncWrite", True):
+            return
+        self._start_sync_worker(trigger="manual")
+
+    def shutdown(self) -> None:
+        """Stop timers and attempt a final cloud sync before exiting."""
+        if self._shutting_down:
+            return
+        self._shutting_down = True
+        if self._tick_timer is not None:
+            try:
+                self._tick_timer.stop()
+            except Exception:
+                pass
+        try:
+            cfg = self._load_sync_config()
+            cloud_on = bool(ss.cloud_configured(cfg))
+            github_on = bool(cfg.configured and cfg.enabled and not cfg.problems())
+            dirty = self.store.get_meta("dirty", "0") == "1"
+            cloud_needs = cloud_on and (
+                dirty or bool(self.store.list_sync_deleted())
+                or any(not int(r.get("cloud_rev") or 0)
+                       for r in self.store.list_entries()))
+            if cloud_needs or (github_on and dirty):
+                self._log("Shutting down — final cloud sync…")
+                done = threading.Event()
+                result: dict = {}
+
+                def work():
+                    try:
+                        if cloud_on:
+                            result["cloud"] = self._cloud_sync_fn(
+                                config=cfg, store=self.store,
+                                catalog=self.catalog)
+                        if github_on and (dirty or cloud_needs):
+                            result["github"] = self._github_sync_fn(
+                                config=cfg, store=self.store,
+                                catalog=self.catalog)
+                    except Exception as exc:
+                        result["err"] = str(exc)
+                    finally:
+                        done.set()
+
+                threading.Thread(target=work, daemon=True,
+                                 name="spoilage-sync-exit").start()
+                done.wait(timeout=8.0)
+        except Exception:
+            pass
+        try:
+            self.store.close()
+        except Exception:
+            pass
 
     # ── prototype stubs ──────────────────────────────────────────────
     def _stub(self, name: str) -> None:
@@ -1264,7 +1794,7 @@ class SpoilageMainWindow(QMainWindow):
         except Exception:
             pass
         try:
-            self.store.close()
+            self.shutdown()
         except Exception:
             pass
         super().closeEvent(event)
@@ -1290,6 +1820,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="local spoilage-mail.json path (default apps/spoilage/data/spoilage-mail.json)")
     parser.add_argument("--sync-config", default=None, metavar="PATH",
                         help="local spoilage-sync.json path (default apps/spoilage/data/spoilage-sync.json)")
+    parser.add_argument("--workflow-session", default=None, metavar="PATH",
+                        help="workflow session cache path (default apps/spoilage/data/workflow-session.json)")
     return parser
 
 
@@ -1323,6 +1855,7 @@ def main(argv=None) -> int:
         store_path=store_path, reference_dir=ref_dir,
         parity=not args.no_parity, deeplink=deeplink,
         mail_config_path=args.mail_config, sync_config_path=args.sync_config,
+        workflow_session_path=args.workflow_session,
     )
     window.show()
     if args.shot:

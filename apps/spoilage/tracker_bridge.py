@@ -22,5 +22,6 @@ import inventory_parity as ip  # noqa: E402
 import spoilage_db as sd  # noqa: E402
 import spoilage_mail as sm  # noqa: E402
 import spoilage_sync as ss  # noqa: E402
+import workflow_client as wc  # noqa: E402
 
-__all__ = ["TRACKER_DIR", "sd", "ip", "sm", "ss"]
+__all__ = ["TRACKER_DIR", "sd", "ip", "sm", "ss", "wc"]

@@ -23,7 +23,8 @@ or directly:
 Flags: `--store PATH`, `--reference-dir PATH`, `--no-parity`,
 `--inventory-check UPC [--shelf N --backstock N --total N]`, `--shot PATH`,
 `--mail-config PATH` (default `apps/spoilage/data/spoilage-mail.json`),
-`--sync-config PATH` (default `apps/spoilage/data/spoilage-sync.json`).
+`--sync-config PATH` (default `apps/spoilage/data/spoilage-sync.json`),
+`--workflow-session PATH` (default `apps/spoilage/data/workflow-session.json`).
 
 Upstream repos are located via `suiteqt.upstream` (siblings of this repo by
 default; override with `SPOILAGE_REPO`, `INVENTORY_REPO`, or `SUITE_ROOT`).
@@ -32,7 +33,7 @@ default; override with `SPOILAGE_REPO`, `INVENTORY_REPO`, or `SUITE_ROOT`).
 
 ```bash
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s apps/spoilage/tests -q
-# Ran 21 tests — OK
+# Ran 42 tests — OK
 ```
 
 Covers the table model (columns/values/colours/strikeout/sorting), all dialog
@@ -46,7 +47,15 @@ inventory-check replacement, audit stock, note collation, throw-away, CSV/JSON
 export, undo callback, deep link mode+prefill, scan routing by mode, unknown UPC
 handling; report email recipients config round-trip via the dialog, injected
 sender worker logging + store meta, sync worker fake cloud/GitHub results & error
-paths, and no-network behaviour when configs are missing).
+paths, and no-network behaviour when configs are missing; cached workflow
+identity restore, role/default permission resolution, readonly/staff/manager
+controls, badge + source filtering, shared workflow-window callback wiring and
+guards across every write entry point; cloud report-schedule prefill/save/failure
+and recipient permission guard; config-state startup logs, 15 s background tick
+and timer lifecycle, scheduled-email due/skip/backoff, cloud effective recipients
+and mark-sent handling, auto dirty/pull throttles, sync dirty clearing, GitHub backup
+decisions, failure-log suppression, conflict field detail, pull quiet mode, final
+shutdown sync and closeEvent shutdown).
 
 ## Feature parity with the Tk app
 
@@ -61,15 +70,15 @@ paths, and no-network behaviour when configs are missing).
 | Entry details: lots, per-lot edit/throw/delete, shared worker note | `dialogs.EntryDetailsDialog` | implemented |
 | Undo history (last 10 edits, multi-select undo) | `dialogs.UndoHistoryDialog` | implemented |
 | Expiring report + copy | `dialogs.ReportDialog` | implemented |
-| Email recipients & schedule dialog (local `spoilage-mail.json`, daily time, frequency, validation via `spoilage_mail`) | `dialogs.RecipientsDialog` + `app._edit_recipients` (config path injectable) | implemented |
-| Send email (coming-week report via `spoilage_mail.send_report_email` in a `QThread` worker, logs result, records meta; skipped with clear log when SMTP config incomplete) | `app._send_email_now` + `suiteqt.workers.start_worker` | implemented (manual trigger; scheduled auto-send tick not wired) |
-| Sync now (cloud sync via `spoilage_sync.cloud_sync_now` + GitHub backup via `sync_now` in a worker; logs summary; no-op with clear log when unconfigured) | `app._sync_now` + `suiteqt.workers.start_worker` | implemented (manual trigger; auto-sync background tick not wired) |
+| Email recipients & schedule dialog (local `spoilage-mail.json` + shared cloud schedule prefill/save when cloud sync configured, `canManageRecipients` guard) | `dialogs.RecipientsDialog` + `app._edit_recipients` (injectable cloud fetch/save, config path injectable) | implemented |
+| Send email (coming-week report via `spoilage_mail.send_report_email` in a `QThread` worker, cloud effective recipients + `mark_report_sent_cloud`, logs result, records meta; skipped with clear log when SMTP config incomplete) | `app._send_email_now` / `_start_email_worker` + `suiteqt.workers.start_worker` | implemented (manual + scheduled triggers) |
+| Sync now (cloud sync via `spoilage_sync.cloud_sync_now` + GitHub backup via `sync_now` in a worker; dirty handling, pull/auto/manual triggers, failure log suppression, conflict field detail; logs summary; no-op with clear log when unconfigured) | `app._sync_now` / `_start_sync_worker` + `suiteqt.workers.start_worker` | implemented (manual + auto/pull triggers) |
 | Export CSV / JSON, delete confirmations, reference reload | `app.py` | implemented |
 | Keyboard-wedge scan bursts + scan box + GTIN warning + mode routing | `suiteqt.scan.ScannerBurstFilter` + `app.py` | implemented |
 | Inv-check deep link (`--inventory-check …`) | `open_inventory_check_deeplink` + flags | implemented |
 | Stock parity mirrored onto Barcode Inventory DBs via `inventory_parity` | `_sync_inventory_stock` (same calls/actor) | implemented |
-| Workflow client / roles / permissions / inbox | disabled `Workflow…` button | not ported |
-| Automatic background tick (scheduled daily email + auto sync every ~15 s) | not started in the port | add with `QTimer` + the same worker methods |
+| Workflow client / roles / permissions / source filtering / badge / inbox window | `tracker_bridge.wc` + `app._workflow_*` + `suiteqt.workflow_ui.open_workflow_window` | implemented |
+| Automatic background tick (scheduled daily email + auto/pull sync every 15 s) and final shutdown sync | `QTimer` + `_background_tick`, `_check_scheduled_email`, `_maybe_sync_auto`, `shutdown()` | implemented |
 
 The Tk app's test suite (`spoilage-tracker/test_spoilage.py`, 47 tests) guards
 the shared data layer; the port reuses that layer unchanged so those guarantees
@@ -82,9 +91,9 @@ carry over.
 | `app.py` | `SpoilageMainWindow`, service methods, CLI / deep link / `--shot` |
 | `dialogs.py` | `ExpiryDialog`, `ThrowawayDialog`, `StockAuditDialog`, `InventoryCheckDialog`, `EntryDetailsDialog`, `UndoHistoryDialog`, `ReportDialog`, `RecipientsDialog` |
 | `models.py` | columns, sort keys, `format_logged`, `ExpiryTableModel` |
-| `tracker_bridge.py` | imports upstream `spoilage_db` + `inventory_parity` + `spoilage_mail` + `spoilage_sync` via `suiteqt.upstream` |
+| `tracker_bridge.py` | imports upstream `spoilage_db` + `inventory_parity` + `spoilage_mail` + `spoilage_sync` + `workflow_client` via `suiteqt.upstream` (always set `--workflow-session`/temp path in tests) |
 | `prepare_demo.py` | safe SQLite-backup copies of local store + reference DBs into `data/`, demo lot seeding |
-| `tests/test_spoilage_port.py` | 21 offscreen Qt tests |
+| `tests/test_spoilage_port.py` | 42 offscreen Qt tests |
 
 ## Behaviour notes (same as Tk app)
 

@@ -3,11 +3,12 @@
 PySide6 (Qt 6 Widgets) port of the Barcode Inventory scanner desktop app inside
 `pyside6-conversion/apps/inventory`. The data layer is **not** reimplemented:
 it imports the unchanged upstream pure-Python modules from the sibling
-`barcode-inventory` repo (`inventory_db`, `data_quality`, `spoilage_bridge`)
-through `suiteqt.upstream`, and only the UI layer is new. Tk UI modules
-(`scanner_app.py`, `data_quality_ui.py`, `price_batches_ui.py`,
-`category_changes_ui.py`, `workflow_ui.py`, `copos_populate_ui.py`) are never
-imported.
+`barcode-inventory` repo (`inventory_db`, `data_quality`, `spoilage_bridge`,
+`workflow_client`, `cloud_sync`) through `suiteqt.upstream`, and only the UI
+layer is new. Tk UI modules (`scanner_app.py`, `data_quality_ui.py`,
+`price_batches_ui.py`, `category_changes_ui.py`, `workflow_ui.py`,
+`copos_populate_ui.py`) are never imported. The workflow window itself is the
+shared PySide6 port in `suiteqt/workflow_ui.py`.
 
 No Tk UI, no network by default, no real store data or local paths in this
 folder. Nothing in the upstream repos is modified.
@@ -38,6 +39,10 @@ CLI flags:
                        Audit inventory dated-stock comparison
 --offline              offline mode — default true; no network lookups
 --online               opt-in: use the upstream online lookup chain
+--workflow-session PATH  workflow session cache file (default:
+                       apps/inventory/data/workflow-session.json, git-ignored)
+--cloud-config PATH    cloud sync config file (default:
+                       apps/inventory/data/cloud-sync.json, git-ignored)
 ```
 
 Optional demo helper (copies sibling upstream SQLite DBs into ignored `data/`
@@ -120,18 +125,72 @@ via the SQLite backup API; upstream files are opened read-only):
   splits and the edit history stay compatible with the Tk app and the web/D1
   side; re-opening the database file with upstream `InventoryDB` returns the
   same rows/fields.
+- **Workflow window + permissions (wave 1)**: header **Workflow…** button opens
+  the shared non-modal PySide6 `suiteqt.workflow_ui` window (sign-in/session
+  panel, Inbox, Tasks + notes/@mentions, Activity, Users/aisles, Access log)
+  with `open_workflow_window(parent, client, on_identity, app_name,
+  on_open_price_batches, on_open_category_changes)`. The app owns an upstream
+  `WorkflowClient` (injectable via `workflow_client=`) with a temp/CLI session
+  path; the cached identity is restored offline at startup and switches to the
+  first allowed aisle. Header badge shows `Workflow: <name> (<role>)` (+
+  `· offline identity`). Per-aisle access (`none/read/write/manage`) and the
+  upstream permission keys/defaults (`canWriteInventory`,
+  `canAmendInventory`, `canDeleteInventory`, `canEditProductMetadata`,
+  `canManageDatabases`, `canAddCategory`, `canSyncWrite`, `canAuditCatalog`,
+  `canAuditInventory`, `canRelookup`, `canExport`, `canManageUsers`, …) gate
+  buttons (scan/Add, New/Edit databases, Add category, Sync Data, Live Mode,
+  audit modes, Undo, export, action buttons, category combo, discontinued
+  checkbox, details) and every service action with the same read-only /
+  no-access / permission-denied log messages. Price batches… / Categories…
+  hooks call the app's remaining stubs for now. `_on_workflow_identity`
+  updates identity, badge, controls and refresh; `_open_workflow_ui` reuses and
+  refreshes an existing visible window.
+- **Sync Data dialog (wave 1)**: toolbar **Sync Data** opens the exact upstream
+  four modes (Merge both ways / Add local new items to cloud only / Bring
+  cloud new items into local only / Wipe local & refresh from cloud) with
+  Cloud URL + Sync token fields prefilled from `cloud_sync.load_cloud_config`
+  (override via `cloud_config_path=` / `--cloud-config`, never the real
+  upstream config in tests), helper note, Run Sync validation, confirm before
+  wipe, `save_cloud_config` to the configured path, `suiteqt.workers`
+  background run with progress→status polling, logs
+  `Sync Data — <summary>` / `Sync Data (<mode>) failed: …`, hooks
+  `_cloud_sync_before_wipe` / `_cloud_pause_for_manual` /
+  `_cloud_resume_after_manual`, reopen DB after success/wipe failure, and
+  disables while Live Mode is on. Cloud functions come from injectable
+  `cloud_api` (default upstream `cloud_sync`; fakes in tests).
+- **Live Mode / LiveInventoryDB (wave 1)**: toolbar **Live Mode** requires
+  configured cloud URL/token (`load_cloud_config`), exports the cloud catalog,
+  builds a temp `live-mirror` registry and switches the app to it; mutations go
+  through `LiveInventoryDB(InventoryDB)` → `_live_update_fields` /
+  `_live_set_quantity` / `_live_delete_product` (`live_request` PATCH/DELETE
+  with `base_rev`, `base_fields`, `op_id`, conflict prompt
+  `LiveConflictDialog` keep/force/safe-field retry, mirror import, exact live
+  logs). Scans use `/api/inventory/scan` (audit flags, conflict keep/force,
+  audit ignored/new, lookup queued), re-lookup uses `/api/inventory/relookup`,
+  and a single-shot `QTimer` polls `live_refresh_mirror` every 30 s (paused
+  while resolving/modal, rescheduled on error). The Live Mode button shows
+  `Live Mode: ON`, the window title gains `· LIVE MODE`, New/Edit databases /
+  Add category / Sync Data are disabled, and toggling off (requires no pending
+  scans) restores the local registry/DB, buttons and title. Local databases
+  are never modified; close stops timers/agent and leaves local rows intact.
 
-## Clearly-labelled stubs / gaps (no fake parity, no network)
+## Wave 1 upstream parity coverage
 
-Menu entries and toolbar **Tools** actions exist with tooltips
-`not wired in PySide6 port yet — no network calls.`; invoking each logs that
-message and appends to `stub_log` without touching the network:
+| Area | Upstream source | PySide6 port |
+|---|---|---|
+| Workflow window (login/session, Inbox, Tasks + notes/@mentions, Activity, Users/aisles, Access log, TaskEditor, UserEditor, hooks) | `barcode-inventory/workflow_ui.py` (shared module) | `suiteqt/workflow_ui.py` PySide6 port + `tests/test_workflow_ui.py` |
+| Workflow identity + per-aisle/permission gating, badge, cached session restore | `scanner_app.py` workflow sections / `workflow_client.py` | `apps/inventory/app.py` + bridge `workflow_client` |
+| Sync Data dialog (4 modes, config, worker progress polling, wipe confirm, logs, reopen DB) | `scanner_app.py` `SyncDataDialog` / `cloud_sync.py` | `apps/inventory/cloud_ui.py` `SyncDataDialog` + app hooks |
+| Live Mode + mirror DB + conflict dialog + polling refresh | `scanner_app.py` `LiveInventoryDB`, `LiveConflictDialog`, `_live_*` | `apps/inventory/cloud_ui.py` + `app.py` `_live_*` with injectable `cloud_api` |
 
-- **Price batches…** — stub (upstream module is Tk UI; not ported).
-- **Category changes…** — stub (upstream module is Tk UI; not ported).
-- **Workflow…** — stub (upstream client uses HTTP + local session file; not
-  wired, no network calls).
-- **Sync Data…** — stub (cloud sync / live mode not wired; no network calls).
+## Clearly-labelled stubs / gaps (remaining later-wave items)
+
+Menu/Tools actions with tooltip `not wired in PySide6 port yet — no network calls.`;
+invoking each logs that message and appends to `stub_log` without touching the
+network:
+
+- **Price batches…** — stub (upstream module is Tk UI; workflow hook wired).
+- **Category changes…** — stub (upstream module is Tk UI; workflow hook wired).
 - **Populate from CoPOS…** — stub (upstream module is Tk UI + CoPOS; not ported).
 - **Manage categories…** — stub (add category is functional via the
   `＋ Add category` prompt; rename/remove UI is not ported).
@@ -143,10 +202,13 @@ Other deliberate gaps:
   and clears the local `pending_lookups` marker (marked `lookup_attempted_at`).
   `--online` opts into upstream `lookup_chain`; default is offline.
 - No image thumbnail fetch, no GS1 browser link, no "Move to database…"
-  bulk-category UI, no all-databases view, no cloud/live mode. Cloud sync and
-  workflow stay local stubs.
+  bulk-category UI, no all-databases view.
 - Data quality external online enrichment and duplicate removal are not ported
   (cross-aisle fill + jump-to-product are).
+- Background `cloud_agent` auto-pull and exit-time merge are not ported; Sync
+  Data runs manually and Live Mode is synchronous (cloud calls are injectable;
+  `_cloud_pause_for_manual` / `_cloud_resume_after_manual` / `_stop_cloud_agent`
+  hooks are in place for a future agent).
 - No `--shot` screenshot helper and no packaging.
 
 ## Upstream modules reused
@@ -158,34 +220,47 @@ Other deliberate gaps:
 - `data_quality.analyze_products`, `build_cross_aisle_preview`,
   `recheck_proposal`
 - `spoilage_bridge.spoilage_stock_for`
+- `workflow_client.WorkflowClient`, `WorkflowError`, `ROLE_LABELS`,
+  `TASK_TYPES`/`TASK_STATUSES`/`TASK_PRIORITIES`/`ACCESS_LEVELS`,
+  `access_for_slug`, `access_for_label`, `display_name_from_identity`,
+  `username_from_identity` (workflow UI lazily imports it via `suiteqt.workflow_ui`)
+- `cloud_sync.CloudConfig`, `CloudSyncError`, `CloudConflictError`,
+  `DEFAULT_CLOUD_URL`, `load_cloud_config`, `save_cloud_config`,
+  `push_local_additions`, `pull_cloud_additions`, `merge_catalogs`,
+  `wipe_local_refresh`, `summarize_result`, `export_cloud_inventory`,
+  `live_refresh_mirror`, `live_request`
 
 ## Tests
 
 ```bash
 cd pyside6-conversion
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s apps/inventory/tests -v
+QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests -p 'test_workflow_ui.py' -v
 ```
 
-Result: **28 tests — OK** (Qt offscreen, tempfile databases with synthetic
-GTINs/products only, no network, no real store data). Coverage includes
-registry/EditDatabases parity vs upstream, scan add/increment/not-found logging
-via injected provider, manual add, details validation + stock warning +
-flags + save with base_fields, delete confirm/discontinued row kept, search/
-filter/sort, audit catalog marks/highlights/anomalies/reset, audit inventory
-3-stage dialog + deep link + spoilage dated-stock read from a temp DB, undo
-history parity, export CSV/JSON, data quality report/cross-aisle fill,
-parity round-trip re-opened with upstream `InventoryDB`, CLI parser + demo
-seed, and stubs invoked with sockets blocked.
+Result: **apps/inventory 49 tests — OK** and **workflow UI 14 tests — OK**
+(Qt offscreen, tempfile databases/config/session paths, fakes for workflow
+client and cloud ops, no network, no real store data). Coverage includes the
+original 28 behaviors (registry, scanning, details, manual add, delete,
+search/sort/audit modes, undo, export, data quality, CLI/demo, parity
+round-trip, remaining stubs with sockets blocked) plus workflow permission
+keys/defaults, badge/identity callbacks, cached session restore, blocked
+actions/logs, allowed actions, workflow window opener contract + reuse, Sync
+Data modes/config/validation/worker/confirm/error/reopen, and Live Mode
+toggle/mirror/scan/edit/delete/conflict/relookup/polling/close with fake cloud
+operations.
 
 ## File map
 
 | File | Purpose |
 |---|---|
-| `app.py` | `InventoryMainWindow` + CLI (`build_parser`, `main`, demo seed, offline provider) |
+| `app.py` | `InventoryMainWindow` + CLI (`build_parser`, `main`, demo seed, offline provider), workflow identity/permissions + sync/live handlers |
 | `dialogs.py` | Product details, Edit databases, Audit inventory override, Undo history, Audit anomalies, Manual add, Data quality |
+| `cloud_ui.py` | `SyncDataDialog`, `LiveConflictDialog`, `LiveInventoryDB` |
 | `models.py` | Table columns, row tints/tags, sort/filter helpers, anomaly/DQ rows, deep-link/args builders |
-| `bridge.py` | Loads upstream `inventory_db`, `data_quality`, `spoilage_bridge` via `suiteqt.upstream` |
+| `bridge.py` | Loads upstream `inventory_db`, `data_quality`, `spoilage_bridge`, `workflow_client`, `cloud_sync` via `suiteqt.upstream` |
 | `prepare_demo.py` | Optional SQLite-backup copy of sibling upstream DBs into git-ignored `data/` |
-| `tests/test_inventory_port.py` | 28 offscreen tests |
+| `tests/test_inventory_port.py` | 49 offscreen tests |
+| `../../tests/test_workflow_ui.py` | 14 offscreen tests for `suiteqt.workflow_ui` |
 | `run.sh` | Launcher wrapper |
 | `.gitignore` | Ignores `data/` and caches |

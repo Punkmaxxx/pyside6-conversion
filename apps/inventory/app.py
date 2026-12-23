@@ -15,16 +15,22 @@ product details dialog (validation, stock mismatch warning, flags, CAS
 base_fields save, delete with confirm), manual add, undo history, export
 CSV/JSON, Audit catalog marks + Anomalies popup, Audit inventory 3-stage
 override dialog with spoilage dated stock + deep link, and a minimal data
-quality dialog.  Price batches / category changes / workflow / cloud sync /
-CoPOS populate are clearly-labelled stubs (logged, no network).
+quality dialog.  Workflow UI (shared ``suiteqt.workflow_ui``) with per-aisle
+identity permissions, Sync Data dialog and Live Mode (cloud mirror DB) are
+wired through injectable clients/cloud ops.  Price batches / category changes /
+CoPOS populate / manage categories remain clearly-labelled stubs (logged, no
+network).
 """
 from __future__ import annotations
 
 import argparse
 import csv
 import json
+import queue
 import sys
+import threading
 import time
+import urllib.parse
 from datetime import datetime
 from pathlib import Path
 
@@ -35,7 +41,7 @@ for _path in (str(HERE), str(REPO)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-from PySide6.QtCore import Qt  # noqa: E402
+from PySide6.QtCore import Qt, QTimer  # noqa: E402
 from PySide6.QtGui import QAction, QKeySequence  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
@@ -71,7 +77,14 @@ from suiteqt.widgets import (  # noqa: E402
     table_card,
 )
 
-from bridge import dq, idb, spoilage_bridge  # noqa: E402
+from bridge import UPSTREAM_DIR, cloud_sync, dq, idb, spoilage_bridge  # noqa: E402
+from bridge import workflow_client as wf_client  # noqa: E402
+import suiteqt.workflow_ui as workflow_ui  # noqa: E402
+from cloud_ui import (  # noqa: E402
+    LiveConflictDialog,
+    LiveInventoryDB,
+    SyncDataDialog,
+)
 from dialogs import (  # noqa: E402
     AuditAnomaliesDialog,
     DataQualityDialog,
@@ -94,8 +107,6 @@ from models import (  # noqa: E402
 STUB_TOOLS = (
     ("price_batches", "Price batches…"),
     ("category_changes", "Category changes…"),
-    ("workflow", "Workflow…"),
-    ("sync_data", "Sync Data…"),
     ("copos_populate", "Populate from CoPOS…"),
     ("manage_categories", "Manage categories…"),
 )
@@ -146,7 +157,9 @@ class InventoryMainWindow(QMainWindow):
 
     def __init__(self, db_path=None, databases_dir=None, label=None,
                  spoilage_db_path=None, lookup_provider=None, offline: bool = True,
-                 spoilage_base_url=None, open_link_callback=None):
+                 spoilage_base_url=None, open_link_callback=None,
+                 workflow_client=None, workflow_state_path=None,
+                 cloud_config_path=None, cloud_api=None):
         super().__init__()
         self.offline = bool(offline)
         self.lookup_provider = lookup_provider or offline_lookup_provider
@@ -154,10 +167,29 @@ class InventoryMainWindow(QMainWindow):
         self.spoilage_base_url = spoilage_base_url or DEFAULT_SPOILAGE_BASE_URL
         self.open_link_callback = open_link_callback
         self._db_closed = False
+        self.workflow_state_path = (Path(workflow_state_path) if workflow_state_path
+                                    else HERE / "data" / "workflow-session.json")
+        self.cloud_config_path = (Path(cloud_config_path) if cloud_config_path
+                                  else HERE / "data" / "cloud-sync.json")
+        self.cloud_api = cloud_api if cloud_api is not None else cloud_sync
+        self.cloud_agent = None
 
         base_dir = Path(databases_dir) if databases_dir else HERE / "data" / "databases"
         self.registry = idb.DatabaseRegistry(base_dir=base_dir)
         self.category_reg = idb.CategoryRegistry(base_dir=base_dir)
+
+        # ── Workflow client + cached identity (offline-safe at startup) ──
+        self.workflow_client = workflow_client or wf_client.WorkflowClient(
+            state_path=self.workflow_state_path, repo_dir=UPSTREAM_DIR)
+        self.workflow_window = None
+        self._workflow_switching = False
+        try:
+            loader = getattr(self.workflow_client, "_load_state", None)
+            if callable(loader):
+                loader()
+        except Exception:
+            pass
+        self.workflow_identity = getattr(self.workflow_client, "identity", None)
 
         if db_path is not None:
             self.label = idb.DatabaseRegistry.label_for_path(db_path)
@@ -169,6 +201,10 @@ class InventoryMainWindow(QMainWindow):
                 labels = self.registry.list_labels()
                 self.label = "Default" if "Default" in labels else (
                     labels[0] if labels else "Default")
+            if self.workflow_identity:
+                allowed_wf = self._workflow_allowed_labels(self.registry.list_labels())
+                if allowed_wf and self.label not in allowed_wf:
+                    self.label = allowed_wf[0]
             self.db = self._open_label_db(self.label)
         self.db_path = self.db.path
 
@@ -190,8 +226,27 @@ class InventoryMainWindow(QMainWindow):
         self.stub_log: list[str] = []
         self._last_spoilage_link = None
 
+        # ── Live Mode state (mirror DB + conflict/refresh state) ──
+        self.live_mode = False
+        self._local_registry = self.registry
+        self._live_registry = None
+        self._live_cfg = None
+        self._live_pending = 0
+        self._live_resolving = False
+        self._live_refreshing = False
+        self._live_relookup_codes: set[str] = set()
+        self._sync_data_dialog = None
+        self._live_refresh_timer = QTimer(self)
+        self._live_refresh_timer.setSingleShot(True)
+        self._live_refresh_timer.timeout.connect(self._start_live_refresh)
+        self._live_paused = threading.Event()
+        self._live_paused.set()
+        self._live_q: queue.Queue = queue.Queue()
+        self._live_results: queue.Queue = queue.Queue()
+
         self._build_ui()
         self._refresh_db_choices()
+        self._apply_workflow_permissions()
         self.refresh_list()
         self._update_window_title()
 
@@ -230,6 +285,14 @@ class InventoryMainWindow(QMainWindow):
         header.addStretch(1)
         self.audit_status_label = label("", "muted")
         header.addWidget(self.audit_status_label)
+        self.workflow_badge = label("", "muted")
+        self.workflow_badge.setStyleSheet(
+            f"color: {PAL['tertiary']}; font-size: 11px;")
+        header.addWidget(self.workflow_badge)
+        self.workflow_btn = button(
+            "Workflow…", self._open_workflow_ui,
+            tooltip="Sign in, inbox, tasks, users and access log")
+        header.addWidget(self.workflow_btn)
         self.stats_label = label("0 products", "muted")
         self.stats_label.setStyleSheet(
             f"background: {PAL['sidebar']}; color: {PAL['secondary']}; "
@@ -250,6 +313,14 @@ class InventoryMainWindow(QMainWindow):
         self.edit_db_btn = button("Edit databases…", self._edit_databases_ui,
                                   tooltip="Reorder, copy, rename, clear or delete labeled databases")
         row1.addWidget(self.edit_db_btn)
+        self.sync_btn = button(
+            "Sync Data", self._open_sync_data_ui,
+            tooltip="Sync the local catalog copy with the cloud catalog")
+        row1.addWidget(self.sync_btn)
+        self.live_btn = button(
+            "Live Mode", self._toggle_live_mode,
+            tooltip="Mirror the shared cloud database (Live Mode)")
+        row1.addWidget(self.live_btn)
         row1.addStretch(1)
         self.details_btn = button("Details…", self.show_selected_details,
                                   tooltip="Edit the selected product (or double-click a row)")
@@ -289,6 +360,12 @@ class InventoryMainWindow(QMainWindow):
         self.stub_actions: dict[str, QAction] = {}
         tools_menu.addAction(self.undo_btn.text(), self._show_undo_history)
         tools_menu.addAction(self.dq_btn.text(), self._show_data_quality)
+        tools_menu.addSeparator()
+        self.workflow_action = tools_menu.addAction(
+            "Workflow…", self._open_workflow_ui)
+        self.sync_action = tools_menu.addAction(
+            "Sync Data…", self._open_sync_data_ui)
+        self.live_action = tools_menu.addAction("Live Mode", self._toggle_live_mode)
         tools_menu.addSeparator()
         for key, title in STUB_TOOLS:
             act = tools_menu.addAction(
@@ -351,7 +428,7 @@ class InventoryMainWindow(QMainWindow):
         self.minus1_btn = button("−1 Qty", lambda: self._adjust_qty(-1))
         self.delete_btn = button("⌫ Delete", self._delete_selected, "danger")
         self.action_buttons = [
-            self.details_btn, self.relookup_btn, self.plus1_btn,
+            self.relookup_btn, self.plus1_btn,
             self.minus1_btn, self.delete_btn,
         ]
         for btn in (self.relookup_btn, self.plus1_btn, self.minus1_btn, self.delete_btn):
@@ -401,12 +478,17 @@ class InventoryMainWindow(QMainWindow):
         tools_bar.addAction("Undo changes…", self._show_undo_history)
         tools_bar.addAction("Data quality…", self._show_data_quality)
         tools_bar.addSeparator()
+        tools_bar.addAction("Workflow…", self._open_workflow_ui)
+        tools_bar.addAction("Sync Data…", self._open_sync_data_ui)
+        tools_bar.addAction("Live Mode", self._toggle_live_mode)
+        tools_bar.addSeparator()
         for key, title in STUB_TOOLS:
             act = tools_bar.addAction(
                 title, lambda k=key, t=title: self._stub(k, t))
             act.setToolTip("not wired in PySide6 port yet — no network calls.")
 
         self._refresh_category_choices()
+        self._style_live_button()
         self._update_action_buttons()
 
     # ------------------------------------------------------------------
@@ -431,14 +513,20 @@ class InventoryMainWindow(QMainWindow):
     # Labeled databases
     # ------------------------------------------------------------------
     def _open_label_db(self, label: str):
+        if getattr(self, "live_mode", False):
+            path = self.registry.path_for(label)
+            return LiveInventoryDB(str(path), self)
         return self.registry.open(label)
 
     def _current_slug(self) -> str:
         return idb.slugify(self.label)
 
     def _refresh_db_choices(self) -> None:
-        labels = self.registry.list_labels()
-        if self.label not in labels:
+        all_labels = list(self.registry.list_labels())
+        labels = self._workflow_allowed_labels(all_labels)
+        if not labels and self._workflow_access_label(self.label) != "none":
+            labels = [self.label]
+        elif self.label not in labels and self._workflow_access_label(self.label) != "none":
             labels = [self.label, *labels]
         self.db_combo.blockSignals(True)
         self.db_combo.clear()
@@ -455,10 +543,16 @@ class InventoryMainWindow(QMainWindow):
     def _on_db_combo_changed(self, text: str) -> None:
         if not text or idb.slugify(text) == idb.slugify(self.label):
             return
+        if self._workflow_access_label(text) == "none":
+            self._log(f"Workflow: no access to database '{text}'.")
+            self._refresh_db_choices()
+            return
         self._switch_db(text)
 
     def _update_window_title(self) -> None:
         title = f"Barcode Inventory — {self.label}"
+        if self.live_mode:
+            title += "  ·  LIVE MODE"
         if self.audit_mode:
             title += " · Audit catalog"
         elif self.inventory_audit_mode:
@@ -504,9 +598,18 @@ class InventoryMainWindow(QMainWindow):
         self.refresh_list()
         self._update_window_title()
         self._log(f"Switched from '{old_label}' to '{self.label}': {self.db_path}")
+        try:
+            self._apply_workflow_permissions(switch=False, update_choices=False)
+        except Exception:
+            pass
         return True
 
     def create_database(self, label: str):
+        if not self._workflow_guard("manage databases", "canManageDatabases"):
+            return False, "Your workflow account cannot manage databases."
+        if self.live_mode:
+            return False, ("Unavailable in Live Mode — database/category management "
+                           "stays local; exit Live Mode or use the web app.")
         raw = (label or "").strip()
         if not raw:
             return False, "Enter a label first."
@@ -517,6 +620,12 @@ class InventoryMainWindow(QMainWindow):
         return True, new_label
 
     def _new_database_ui(self) -> None:
+        if not self._workflow_guard("manage databases", "canManageDatabases"):
+            return
+        if self.live_mode:
+            self._log("Unavailable in Live Mode — database/category management stays "
+                      "local; exit Live Mode or use the web app.")
+            return
         from suiteqt.dialogs import PromptDialog
 
         def _require(value):
@@ -530,6 +639,12 @@ class InventoryMainWindow(QMainWindow):
             self.create_database(dlg.result)
 
     def _edit_databases_ui(self):
+        if not self._workflow_guard("manage databases", "canManageDatabases"):
+            return None
+        if self.live_mode:
+            self._log("Unavailable in Live Mode — database/category management stays "
+                      "local; exit Live Mode or use the web app.")
+            return None
         dlg = EditDatabasesDialog(self, self)
         self._edit_dialog = dlg
         dlg.setModal(True)
@@ -546,6 +661,11 @@ class InventoryMainWindow(QMainWindow):
             db.close()
 
     def delete_database(self, label: str):
+        if not self._workflow_guard("manage databases", "canManageDatabases"):
+            return False, "Your workflow account cannot manage databases."
+        if self.live_mode:
+            return False, ("Unavailable in Live Mode — database/category management "
+                           "stays local; exit Live Mode or use the web app.")
         db_slug = idb.slugify(label)
         if db_slug == self._current_slug():
             self._switch_db(idb.DEFAULT_DATABASE_LABEL)
@@ -555,6 +675,11 @@ class InventoryMainWindow(QMainWindow):
         return ok, message
 
     def rename_database(self, old_label: str, new_label: str):
+        if not self._workflow_guard("manage databases", "canManageDatabases"):
+            return False, "Your workflow account cannot manage databases."
+        if self.live_mode:
+            return False, ("Unavailable in Live Mode — database/category management "
+                           "stays local; exit Live Mode or use the web app.")
         old_slug = idb.slugify(old_label)
         new_slug = idb.slugify(new_label)
         was_current = old_slug == self._current_slug()
@@ -584,12 +709,21 @@ class InventoryMainWindow(QMainWindow):
         return True, message
 
     def copy_database(self, label: str):
+        if not self._workflow_guard("manage databases", "canManageDatabases"):
+            return False, "Your workflow account cannot manage databases."
+        if self.live_mode:
+            return False, ("Unavailable in Live Mode — database/category management "
+                           "stays local; exit Live Mode or use the web app.")
         ok, message = self.registry.copy(label)
         self._refresh_db_choices()
         self._log(message)
         return ok, message
 
     def clear_database(self, label: str):
+        if not self._workflow_guard("manage databases", "canManageDatabases"):
+            return False, 0
+        if self.live_mode:
+            return False, 0
         if not self.registry.exists(label):
             return False, 0
         db_slug = idb.slugify(label)
@@ -608,6 +742,777 @@ class InventoryMainWindow(QMainWindow):
         return True, removed
 
     # ------------------------------------------------------------------
+    # Multi-user workflow identity / per-aisle permissions
+    # ------------------------------------------------------------------
+    def _workflow_allowed_labels(self, labels):
+        ident = getattr(self, "workflow_identity", None)
+        if not ident:
+            return list(labels)
+        return [lbl for lbl in labels if wf_client.access_for_label(ident, lbl) != "none"]
+
+    def _workflow_access_label(self, label=None) -> str:
+        ident = getattr(self, "workflow_identity", None)
+        if not ident:
+            return "manage"
+        return wf_client.access_for_label(ident, label or getattr(self, "label", ""))
+
+    def _workflow_perm(self, key: str, default: bool = True) -> bool:
+        ident = getattr(self, "workflow_identity", None)
+        if not ident:
+            return default
+        perms = ident.get("permissions") or {}
+        if key in perms:
+            return bool(perms.get(key))
+        role = str((ident.get("user") or {}).get("role") or "readonly")
+        if key in ("canManageDatabases", "canAddCategory", "canSyncWrite", "canManageUsers"):
+            return role == "admin"
+        if key in ("canEditProductMetadata", "canDeleteInventory", "canRelookup"):
+            return role in ("admin", "manager")
+        if key in ("canWriteInventory", "canAmendInventory", "canAuditInventory",
+                   "canWriteSpoilage"):
+            return role in ("admin", "manager", "staff")
+        if key in ("canAuditCatalog", "canRead", "canExport"):
+            return True
+        return default
+
+    def _workflow_write_allowed(self, label=None) -> bool:
+        return self._workflow_access_label(label) in ("write", "manage")
+
+    def _workflow_write_ok(self, action: str = "", label=None) -> bool:
+        access = self._workflow_access_label(label)
+        if access in ("write", "manage"):
+            return True
+        who = (wf_client.display_name_from_identity(
+            getattr(self, "workflow_identity", None)) or "Workflow user")
+        where = label or getattr(self, "label", "")
+        if access == "none":
+            self._log(f"Workflow: {who} has no access to '{where}' — "
+                      f"{action or 'this action'} blocked.")
+        else:
+            self._log(f"Workflow: {who} has read-only access to '{where}' — "
+                      f"{action or 'this action'} blocked.")
+        return False
+
+    def _workflow_guard(self, action: str, perm_key: str | None = None,
+                        default: bool = True) -> bool:
+        if not self._workflow_write_ok(action):
+            return False
+        if perm_key and not self._workflow_perm(perm_key, default):
+            self._log(f"Workflow: {action} blocked — your account does not have "
+                      "permission for this action.")
+            return False
+        return True
+
+    def _apply_workflow_permissions(self, switch: bool = True,
+                                    update_choices: bool = True) -> None:
+        if getattr(self, "_workflow_switching", False):
+            return
+        ident = getattr(self, "workflow_identity", None)
+        labels = list(self.registry.list_labels())
+        allowed = self._workflow_allowed_labels(labels)
+        if switch and ident and allowed and self.label not in allowed:
+            self._workflow_switching = True
+            try:
+                self._switch_db(allowed[0])
+            finally:
+                self._workflow_switching = False
+        if update_choices:
+            self._refresh_db_choices()
+        access = self._workflow_access_label(self.label)
+        read_only = access in ("read", "none")
+        write_ok = not read_only
+        live = bool(getattr(self, "live_mode", False))
+        if hasattr(self, "scan_entry"):
+            self.scan_entry.setEnabled(write_ok)
+            if hasattr(self, "add_btn"):
+                self.add_btn.setEnabled(write_ok)
+        if hasattr(self, "new_db_btn"):
+            self.new_db_btn.setEnabled(
+                self._workflow_perm("canManageDatabases", True) and not live)
+        if hasattr(self, "edit_db_btn"):
+            self.edit_db_btn.setEnabled(
+                self._workflow_perm("canManageDatabases", True) and not live)
+        if hasattr(self, "add_cat_btn"):
+            self.add_cat_btn.setEnabled(
+                self._workflow_perm("canAddCategory", True) and not live)
+        if hasattr(self, "manage_cat_btn"):
+            self.manage_cat_btn.setEnabled(
+                self._workflow_perm("canAddCategory", True) and not live)
+        if hasattr(self, "sync_btn"):
+            self.sync_btn.setEnabled(
+                self._workflow_perm("canSyncWrite", True) and not live)
+        if hasattr(self, "live_btn"):
+            self.live_btn.setEnabled(
+                write_ok and self._workflow_perm("canWriteInventory", True))
+        if hasattr(self, "audit_btn"):
+            self.audit_btn.setEnabled(self._workflow_perm("canAuditCatalog", True))
+        if hasattr(self, "inventory_audit_btn"):
+            self.inventory_audit_btn.setEnabled(
+                write_ok and self._workflow_perm("canAuditInventory", True))
+        if hasattr(self, "anomalies_btn"):
+            self.anomalies_btn.setEnabled(True)
+        if hasattr(self, "undo_btn"):
+            self.undo_btn.setEnabled(
+                write_ok and self._workflow_perm("canWriteInventory", True))
+        if hasattr(self, "dq_btn"):
+            self.dq_btn.setEnabled(True)
+        self._update_action_buttons()
+        if ident:
+            user = ident.get("user") or {}
+            name = (wf_client.display_name_from_identity(ident)
+                    or wf_client.username_from_identity(ident) or "User")
+            role = wf_client.ROLE_LABELS.get(
+                str(user.get("role") or "readonly"), str(user.get("role") or ""))
+            signed_in = bool(getattr(self.workflow_client, "signed_in", False))
+            self.workflow_badge.setText(
+                f"Workflow: {name} ({role})"
+                + (" · offline identity" if not signed_in else "") + " · ")
+        elif hasattr(self, "workflow_badge"):
+            self.workflow_badge.setText("")
+
+    def _open_workflow_ui(self):
+        existing = self.workflow_window
+        if existing is not None:
+            try:
+                if existing.isVisible():
+                    existing.raise_()
+                    existing.activateWindow()
+                    existing.refresh_all()
+                    return existing
+            except Exception:
+                pass
+        self.workflow_window = workflow_ui.open_workflow_window(
+            self, client=self.workflow_client,
+            on_identity=self._on_workflow_identity, app_name="Barcode Inventory",
+            on_open_price_batches=self.stub_price_batches,
+            on_open_category_changes=self.stub_category_changes)
+        return self.workflow_window
+
+    def _on_workflow_identity(self, identity) -> None:
+        self.workflow_identity = identity
+        self._apply_workflow_permissions(switch=True)
+        self.refresh_list()
+        self._update_queue_status()
+
+    # ------------------------------------------------------------------
+    # Sync Data dialog + background hooks
+    # ------------------------------------------------------------------
+    def _update_queue_status(self) -> None:
+        return None
+
+    def _open_sync_data_ui(self):
+        if not self._workflow_guard("sync data", "canSyncWrite"):
+            return None
+        if self.live_mode:
+            self._log("Sync Data is unavailable in Live Mode — Live Mode already "
+                      "mirrors the cloud database; exit Live Mode to use manual "
+                      "Sync Data.")
+            return None
+        existing = self._sync_data_dialog
+        if existing is not None:
+            try:
+                existing.raise_()
+                existing.activateWindow()
+                return existing
+            except RuntimeError:
+                self._sync_data_dialog = None
+        self._sync_data_dialog = SyncDataDialog(self)
+        self._sync_data_dialog.show()
+        return self._sync_data_dialog
+
+    def _cloud_sync_before_wipe(self) -> None:
+        try:
+            self.db.close()
+        except Exception:
+            pass
+
+    def _cloud_pause_for_manual(self) -> None:
+        agent = getattr(self, "cloud_agent", None)
+        if agent is not None:
+            agent.pause(wait=True)
+
+    def _cloud_resume_after_manual(self) -> None:
+        agent = getattr(self, "cloud_agent", None)
+        if agent is not None:
+            agent.resume(reload=True)
+
+    def _reopen_db_after_sync(self, preferred: str | None = None):
+        """Close/reopen the active SQLite database after a cloud sync."""
+        try:
+            self.db.close()
+        except Exception:
+            pass
+        desired = preferred or self.label
+        labels = list(self.registry.list_labels())
+        label = None
+        if desired in labels:
+            label = desired
+        else:
+            for lbl in labels:
+                if idb.slugify(lbl) == idb.slugify(desired):
+                    label = lbl
+                    break
+        if label is None:
+            label = "Default" if "Default" in labels else (labels[0] if labels else "Default")
+        self.label = label
+        self.db = self._open_label_db(label)
+        self.db_path = self.db.path
+        if hasattr(self, "header_db_label"):
+            self.header_db_label.setText(self.label)
+        self._refresh_db_choices()
+        self._update_window_title()
+        if hasattr(self, "search_entry"):
+            self.search_entry.blockSignals(True)
+            self.search_entry.clear()
+            self.search_entry.blockSignals(False)
+        self.refresh_list()
+        self._update_queue_status()
+        try:
+            self.scan_entry.setFocus()
+        except Exception:
+            pass
+        return self.label
+
+    # ------------------------------------------------------------------
+    # Live Mode (desktop as a client of the shared cloud database)
+    # ------------------------------------------------------------------
+    def _live_op_id(self, prefix: str = "desk") -> str:
+        return f"{prefix}_{time.time_ns()}_{int(time.monotonic() * 1000) % 100000}"
+
+    def _schedule_live_refresh(self, delay_ms: int = 30000) -> None:
+        if not self.live_mode:
+            return
+        if self._live_refresh_timer.isActive():
+            self._live_refresh_timer.stop()
+        self._live_refresh_timer.start(max(500, int(delay_ms)))
+
+    def _start_live_refresh(self):
+        if not self.live_mode or self._live_refreshing:
+            return None
+        modal_open = (
+            QApplication.activeModalWidget() is not None
+            or self._inventory_audit_popup is not None
+            or self._sync_data_dialog is not None
+            or self._live_resolving
+        )
+        if modal_open:
+            self._schedule_live_refresh(5000)
+            return None
+        self._live_refreshing = True
+        cs = self.cloud_api
+        try:
+            res = cs.live_refresh_mirror(self._live_registry, self._live_cfg)
+            err = None
+        except Exception as exc:
+            res = None
+            err = str(exc)
+        self._live_refreshing = False
+        if not self.live_mode:
+            return res
+        if err:
+            self._log(f"Live refresh failed: {err}")
+            self._schedule_live_refresh(15000)
+            return None
+        self._refresh_db_choices()
+        labels = list(self.registry.list_labels())
+        if self.label not in labels:
+            old_slug = idb.slugify(self.label)
+            pick = next((l for l in labels if idb.slugify(l) == old_slug), None) or (
+                "Default" if "Default" in labels
+                else (labels[0] if labels else "Default"))
+            self._reopen_db_after_sync(preferred=pick)
+        else:
+            self.category_reg = idb.CategoryRegistry(base_dir=self.registry.base_dir)
+            self._refresh_category_choices()
+            self.refresh_list()
+        self._update_queue_status()
+        changed = int((res or {}).get("changed") or 0) if isinstance(res, dict) else 0
+        if changed:
+            databases = (res or {}).get("databases", 0)
+            self._log(f"Live refresh: {changed} cloud row(s) synced "
+                      f"({databases} databases)")
+        self._schedule_live_refresh(30000)
+        return res
+
+    def _style_live_button(self) -> None:
+        if not hasattr(self, "live_btn"):
+            return
+        if self.live_mode:
+            self.live_btn.setText("Live Mode: ON")
+            self.live_btn.setStyleSheet(
+                f"background: {PAL['green']}; color: white; font-weight: 700;")
+        else:
+            self.live_btn.setText("Live Mode")
+            self.live_btn.setStyleSheet(
+                f"color: {PAL['green']}; font-weight: 600;")
+
+    def _live_show_conflict(self, data: dict) -> str:
+        dlg = LiveConflictDialog(self, data)
+        dlg.exec()
+        return dlg.choice
+
+    def _mirror_import(self, db_slug: str, rec: dict) -> None:
+        if not rec or not rec.get("upc"):
+            return
+        row = dict(rec)
+        try:
+            if self.live_mode and idb.slugify(self.label) == str(db_slug):
+                try:
+                    self.db.import_product(row, overwrite=True)
+                except Exception:
+                    pass
+            else:
+                base = (Path(self._live_registry.base_dir)
+                        if self._live_registry is not None
+                        else Path(self.registry.base_dir))
+                path = base / f"{db_slug}.db"
+                db = idb.InventoryDB(str(path))
+                try:
+                    db.import_product(row, overwrite=True)
+                finally:
+                    db.close()
+        except Exception:
+            pass
+
+    def _live_update_fields(self, code: str, fields: dict, base_fields=None):
+        cs = self.cloud_api
+        cfg = self._live_cfg
+        slug = self._current_slug()
+        row = self.db.get(code) or {}
+        payload_fields = dict(fields)
+        baseline = dict(base_fields) if isinstance(base_fields, dict) else {
+            key: row.get(key) for key in payload_fields}
+        base_rev = int(row.get("rev") or 0)
+        path = (f"/api/inventory/products/{urllib.parse.quote(str(code), safe='')}"
+                f"?db={urllib.parse.quote(slug, safe='')}")
+        force = False
+        conflict_cls = getattr(cs, "CloudConflictError", None)
+        sync_cls = getattr(cs, "CloudSyncError", None)
+
+        def _is_conflict(exc) -> bool:
+            return conflict_cls is not None and isinstance(exc, conflict_cls)
+
+        def _is_sync_error(exc) -> bool:
+            if conflict_cls is not None and isinstance(exc, conflict_cls):
+                return True
+            return sync_cls is not None and isinstance(exc, sync_cls)
+
+        for _attempt in range(3):
+            payload = dict(payload_fields)
+            payload["op_id"] = self._live_op_id("edit")
+            payload["base_rev"] = base_rev
+            if not force:
+                payload["base_fields"] = {
+                    key: baseline.get(key) for key in payload_fields
+                    if key in baseline}
+            if force:
+                payload["force"] = True
+            try:
+                data = cs.live_request(cfg, "PATCH", path, payload, timeout=20)
+            except Exception as exc:
+                if _is_conflict(exc):
+                    data = getattr(exc, "data", None) or {}
+                    self._live_resolving = True
+                    choice = self._live_show_conflict(data)
+                    self._live_resolving = False
+                    conflicts = (data.get("conflicts")
+                                 if isinstance(data.get("conflicts"), list) else [])
+                    first = (conflicts[0] if conflicts
+                             and isinstance(conflicts[0], dict) else {})
+                    c = data.get("conflict") or {}
+                    who = (first.get("updated_by") or c.get("updated_by")
+                           or "another device")
+                    labels_txt = ", ".join(
+                        str(item.get("label")
+                            or str(item.get("field") or "").replace("_", " "))
+                        for item in conflicts if isinstance(item, dict)
+                    ) or "this item"
+                    if choice == "force":
+                        base_rev = int(c.get("current_rev") or 0)
+                        force = True
+                        continue
+                    if conflicts:
+                        conflict_fields = {
+                            str(item.get("field")) for item in conflicts
+                            if isinstance(item, dict) and item.get("field")
+                        }
+                        safe = {key: value for key, value in payload_fields.items()
+                                if key not in conflict_fields}
+                        cloud_prod = data.get("product") or {}
+                        if safe:
+                            safe_payload = dict(safe)
+                            safe_payload["op_id"] = self._live_op_id("edit")
+                            safe_payload["base_rev"] = int(c.get("current_rev") or 0)
+                            prod = cloud_prod
+                            try:
+                                retry = cs.live_request(
+                                    cfg, "PATCH", path, safe_payload, timeout=20)
+                                prod = retry.get("product") or prod
+                            except Exception as exc2:
+                                if not _is_sync_error(exc2):
+                                    raise
+                                self._log(
+                                    f"Live Mode: {code} — kept existing {labels_txt} "
+                                    f"(changed by {who}); other fields not saved: {exc2}")
+                                if prod:
+                                    self._mirror_import(slug, prod)
+                                return self.db.get(code) or prod
+                            if prod:
+                                self._mirror_import(slug, prod)
+                            self._log(
+                                f"Live Mode: {code} — kept existing {labels_txt} "
+                                f"(changed by {who}); saved other fields")
+                            return self.db.get(code) or prod
+                        if cloud_prod:
+                            self._mirror_import(slug, cloud_prod)
+                        self._log(
+                            f"Live Mode: kept existing {labels_txt} for {code} "
+                            f"(changed by {who})")
+                        return self.db.get(code) or cloud_prod
+                    prod = data.get("product") or {}
+                    if prod:
+                        self._mirror_import(slug, prod)
+                    self._log(
+                        f"Live Mode: kept existing data for {code} (changed by {who})")
+                    return self.db.get(code) or prod
+                if _is_sync_error(exc):
+                    self._log(f"Live Mode edit failed for {code}: {exc}")
+                    return row
+                raise
+            prod = data.get("product") or {}
+            if prod:
+                self._mirror_import(slug, prod)
+            notices = (data.get("notices")
+                       if isinstance(data.get("notices"), list) else [])
+            extra = ""
+            if notices:
+                extra = " · also changed elsewhere: " + ", ".join(
+                    f"{n.get('label') or n.get('field')}"
+                    + (f" by {n.get('updated_by')}" if n.get("updated_by") else "")
+                    for n in notices if isinstance(n, dict))
+            self._log(
+                f"{code}: live edit saved"
+                + (f" (by {prod.get('updated_by')})" if prod.get("updated_by") else "")
+                + (" [forced]" if force else "") + extra)
+            return prod
+        return row
+
+    def _live_set_quantity(self, code: str, quantity: int):
+        return self._live_update_fields(code, {"quantity_on_hand": int(quantity)})
+
+    def _live_delete_product(self, code: str):
+        cs = self.cloud_api
+        cfg = self._live_cfg
+        slug = self._current_slug()
+        row = self.db.get(code) or {}
+        base_rev = int(row.get("rev") or 0)
+        path = (f"/api/inventory/products/{urllib.parse.quote(str(code), safe='')}"
+                f"?db={urllib.parse.quote(slug, safe='')}")
+        conflict_cls = getattr(cs, "CloudConflictError", None)
+        sync_cls = getattr(cs, "CloudSyncError", None)
+
+        def _is_conflict(exc) -> bool:
+            return conflict_cls is not None and isinstance(exc, conflict_cls)
+
+        def _is_sync_error(exc) -> bool:
+            if conflict_cls is not None and isinstance(exc, conflict_cls):
+                return True
+            return sync_cls is not None and isinstance(exc, sync_cls)
+
+        for attempt in range(2):
+            payload = {"db": slug, "op_id": self._live_op_id("del"),
+                       "base_rev": base_rev}
+            if attempt == 1:
+                payload["force"] = True
+            try:
+                cs.live_request(cfg, "DELETE", path, payload, timeout=20)
+            except Exception as exc:
+                if _is_conflict(exc):
+                    data = getattr(exc, "data", None) or {}
+                    self._live_resolving = True
+                    choice = self._live_show_conflict(data)
+                    self._live_resolving = False
+                    if choice == "force":
+                        base_rev = int((data.get("conflict") or {})
+                                       .get("current_rev") or 0)
+                        continue
+                    prod = data.get("product") or {}
+                    if prod:
+                        self._mirror_import(slug, prod)
+                    self._log(f"Live Mode: delete cancelled for {code} — kept existing data")
+                    return False
+                if _is_sync_error(exc):
+                    self._log(f"Live Mode delete failed for {code}: {exc}")
+                    return False
+                raise
+            try:
+                idb.InventoryDB.delete(self.db, code)
+            except Exception:
+                pass
+            self._log(f"{code}: deleted live (cloud)"
+                      + (" [forced]" if attempt == 1 else ""))
+            return True
+        return False
+
+    def _live_relookup(self, code: str):
+        cs = self.cloud_api
+        slug = self._current_slug()
+        sync_cls = getattr(cs, "CloudSyncError", None)
+        conflict_cls = getattr(cs, "CloudConflictError", None)
+        try:
+            data = cs.live_request(self._live_cfg, "POST", "/api/inventory/relookup",
+                                   {"db": slug, "upc": code,
+                                    "op_id": self._live_op_id("relookup")},
+                                   timeout=30)
+        except Exception as exc:
+            if ((sync_cls is not None and isinstance(exc, sync_cls))
+                    or (conflict_cls is not None and isinstance(exc, conflict_cls))):
+                self._log(f"{code}: live re-lookup failed: {exc}")
+                return None
+            raise
+        prod = (data or {}).get("product") or {}
+        if prod:
+            self._mirror_import(slug, prod)
+        self.refresh_list(prefer_code=code)
+        check = (data or {}).get("lookup") or {}
+        if check.get("found"):
+            self._log(f"{code}: live re-lookup found via "
+                      f"{check.get('source') or 'online'}")
+        else:
+            self._log(f"{code}: live re-lookup found no new match")
+        return data
+
+    def _queue_live_relookup(self, code: str) -> bool:
+        if code in self._live_relookup_codes:
+            return False
+        self._live_relookup_codes.add(code)
+        try:
+            self._live_relookup(code)
+        finally:
+            self._live_relookup_codes.discard(code)
+        return True
+
+    def _live_process_scan(self, code: str):
+        existing = self.db.get(code)
+        if self.inventory_audit_mode:
+            if existing is None:
+                self._log(f"{code}: not in {self.label} — audit inventory "
+                          f"skipped (add it with Audit catalog mode first)")
+                return None
+            self._open_inventory_audit_popup(code, existing)
+            return None
+        if self.audit_mode and existing is not None:
+            self._mark_audit_scan(code, False)
+            self._log(f"{code}: already in {self.label} — audit catalog "
+                      f"ignored (qty unchanged: {existing['quantity_on_hand']})")
+            self.refresh_list(prefer_code=code)
+            return None
+        if self.audit_mode:
+            self._mark_audit_scan(code, False)
+        item = {
+            "code": code, "db": self._current_slug(),
+            "audit": bool(self.audit_mode),
+            "base_rev": int(existing.get("rev") or 0) if existing else 0,
+            "new_upc": existing is None and not self.audit_mode,
+            "op_id": self._live_op_id("scan"), "label": self.label,
+        }
+        return self._live_scan_request(item)
+
+    def _live_scan_request(self, item: dict):
+        cs = self.cloud_api
+        cfg = self._live_cfg
+        payload = {
+            "db": item["db"], "upc": item["code"], "quantity_delta": 1,
+            "audit": bool(item.get("audit")), "op_id": item["op_id"],
+        }
+        if item.get("new_upc") or item.get("force"):
+            payload["base_rev"] = int(item.get("base_rev") or 0)
+        if item.get("force"):
+            payload["force"] = True
+        conflict_cls = getattr(cs, "CloudConflictError", None)
+        sync_cls = getattr(cs, "CloudSyncError", None)
+
+        def _is_conflict(exc) -> bool:
+            return conflict_cls is not None and isinstance(exc, conflict_cls)
+
+        def _is_sync_error(exc) -> bool:
+            if conflict_cls is not None and isinstance(exc, conflict_cls):
+                return True
+            return sync_cls is not None and isinstance(exc, sync_cls)
+
+        try:
+            data = cs.live_request(cfg, "POST", "/api/inventory/scan",
+                                   payload, timeout=20)
+        except Exception as exc:
+            if _is_conflict(exc):
+                data = getattr(exc, "data", None) or {}
+                conflict = data.get("conflict") or {}
+                self._live_resolving = True
+                choice = self._live_show_conflict(data)
+                self._live_resolving = False
+                if choice == "force":
+                    retry = dict(item)
+                    retry["base_rev"] = int(conflict.get("current_rev") or 0)
+                    retry["force"] = True
+                    retry["op_id"] = self._live_op_id("scan")
+                    self._log(f"{item['code']}: conflict — forcing live add/edit "
+                              f"(rev {conflict.get('current_rev')})")
+                    return self._live_scan_request(retry)
+                prod = data.get("product") or {}
+                if prod:
+                    self._mirror_import(item["db"], prod)
+                who = conflict.get("updated_by") or "another device"
+                self._log(f"{item['code']}: conflict — kept existing/conflicting data "
+                          f"from {who}; scan not applied")
+                if idb.slugify(self.label) == item["db"]:
+                    self.refresh_list(prefer_code=item["code"])
+                return None
+            if _is_sync_error(exc):
+                self._log(f"Live Mode scan failed for {item['code']}: {exc} — not saved!")
+                return None
+            raise
+
+        is_current = idb.slugify(self.label) == item["db"]
+        product = data.get("product") or {}
+        audit_info = data.get("audit") or {}
+        audit_ignored = bool(audit_info.get("ignored"))
+        if item.get("audit"):
+            is_new_audit = bool(audit_info.get("added")
+                                and not audit_info.get("forced"))
+            self._mark_audit_scan(item["code"], is_new_audit, item["db"])
+        if audit_ignored:
+            if product:
+                self._mirror_import(item["db"], product)
+            self._log(f"{item['code']}: live audit — already in "
+                      f"{item.get('label', item['db'])} (ignored, qty unchanged)")
+            if is_current:
+                self.refresh_list(prefer_code=item["code"])
+        else:
+            if product:
+                self._mirror_import(item["db"], product)
+            msg = (f"{item['code']}  {product.get('title') or '(no title)'}  "
+                   f"[live qty {product.get('quantity_on_hand')}]")
+            if data.get("audit") and data["audit"].get("added"):
+                msg = "Live audit: new UPC added — " + msg
+            if data.get("audit") and data["audit"].get("forced"):
+                msg += " (forced)"
+            if (data.get("lookup") or {}).get("queued"):
+                msg += " · lookup queued"
+                self._schedule_live_refresh(3500)
+            self._log(msg)
+            if is_current:
+                self.refresh_list(prefer_code=item["code"])
+        return data
+
+    def _toggle_live_mode(self) -> bool:
+        if not self._workflow_guard("use Live Mode", "canWriteInventory"):
+            return False
+        if not self.live_mode:
+            cs = self.cloud_api
+            cfg = cs.load_cloud_config(self.cloud_config_path)
+            if not getattr(cfg, "configured", False):
+                self._log("Live Mode needs cloud settings — open Sync Data, enter "
+                          "the URL + token, then try again.")
+                return False
+            try:
+                export = cs.export_cloud_inventory(cfg)
+            except Exception as exc:
+                self._log(f"Live Mode could not reach the cloud database: {exc}")
+                return False
+            live_reg = idb.DatabaseRegistry(base_dir=self.registry.base_dir / "live-mirror")
+            try:
+                cs.live_refresh_mirror(live_reg, cfg, export)
+            except Exception as exc:
+                self._log(f"Live Mode mirror setup failed: {exc}")
+                return False
+            old_slug = self._current_slug()
+            self._local_registry = self.registry
+            self._live_registry = live_reg
+            self._live_cfg = cfg
+            self.live_mode = True
+            agent = getattr(self, "cloud_agent", None)
+            if agent is not None:
+                try:
+                    agent.pause()
+                except Exception:
+                    pass
+            try:
+                self.db.close()
+            except Exception:
+                pass
+            self.registry = live_reg
+            self.category_reg = idb.CategoryRegistry(base_dir=live_reg.base_dir)
+            labels = list(live_reg.list_labels())
+            pick = next((l for l in labels if idb.slugify(l) == old_slug), None) or (
+                "Default" if "Default" in labels
+                else (labels[0] if labels else "Default"))
+            self.label = pick
+            self.db = self._open_label_db(pick)
+            self.db_path = self.db.path
+            if hasattr(self, "header_db_label"):
+                self.header_db_label.setText(self.label)
+            self._refresh_db_choices()
+            self._refresh_category_choices()
+            self._update_window_title()
+            self.refresh_list()
+            self._apply_workflow_permissions(switch=False, update_choices=False)
+            self._style_live_button()
+            self._schedule_live_refresh(30000)
+            self._log("Live Mode ON — this desktop is now a client of the shared cloud "
+                      "database; scans and edits go straight to cloud and refresh every "
+                      "30s. Local databases stay untouched; turn Live Mode off to return "
+                      "to them.")
+            try:
+                self.scan_entry.setFocus()
+            except Exception:
+                pass
+            return True
+        if self._live_pending > 0 or self._live_resolving:
+            self._log(f"Live Mode: {self._live_pending} live scan(s) still queued — "
+                      "wait for them to finish before exiting.")
+            return False
+        try:
+            self._live_refresh_timer.stop()
+        except Exception:
+            pass
+        old_slug = self._current_slug()
+        self.live_mode = False
+        try:
+            self.db.close()
+        except Exception:
+            pass
+        self.registry = self._local_registry
+        self.category_reg = idb.CategoryRegistry(base_dir=self.registry.base_dir)
+        labels = list(self.registry.list_labels())
+        pick = next((l for l in labels if idb.slugify(l) == old_slug), None) or (
+            "Default" if "Default" in labels
+            else (labels[0] if labels else "Default"))
+        self.label = pick
+        self.db = self.registry.open(pick)
+        self.db_path = self.db.path
+        if hasattr(self, "header_db_label"):
+            self.header_db_label.setText(self.label)
+        self._refresh_db_choices()
+        self._refresh_category_choices()
+        self._update_window_title()
+        self.refresh_list()
+        self._apply_workflow_permissions(switch=False, update_choices=False)
+        self._style_live_button()
+        agent = getattr(self, "cloud_agent", None)
+        if agent is not None:
+            try:
+                agent.resume()
+            except Exception:
+                pass
+        self._log("Live Mode OFF — returned to the local SQLite databases "
+                  "(manually sync with Sync Data or merge safely on app exit).")
+        try:
+            self.scan_entry.setFocus()
+        except Exception:
+            pass
+        return True
+
+    # ------------------------------------------------------------------
     # Categories
     # ------------------------------------------------------------------
     def _refresh_category_choices(self) -> list[str]:
@@ -620,6 +1525,11 @@ class InventoryMainWindow(QMainWindow):
         return cats
 
     def add_category(self, name: str):
+        if not self._workflow_guard("edit categories", "canAddCategory"):
+            return False, "Your workflow account cannot add categories."
+        if self.live_mode:
+            return False, ("Unavailable in Live Mode — database/category management "
+                           "stays local; exit Live Mode or use the web app.")
         ok, message = self.category_reg.add(name)
         if ok:
             self._refresh_category_choices()
@@ -627,6 +1537,12 @@ class InventoryMainWindow(QMainWindow):
         return ok, message
 
     def _add_category_ui(self) -> None:
+        if not self._workflow_guard("edit categories", "canAddCategory"):
+            return
+        if self.live_mode:
+            self._log("Unavailable in Live Mode — database/category management stays "
+                      "local; exit Live Mode or use the web app.")
+            return
         from suiteqt.dialogs import PromptDialog
 
         dlg = PromptDialog(self, "Add category",
@@ -715,12 +1631,22 @@ class InventoryMainWindow(QMainWindow):
 
     def _update_action_buttons(self) -> None:
         codes = self.selected_codes() if hasattr(self, "table") else []
-        for btn in getattr(self, "action_buttons", []):
-            btn.setEnabled(bool(codes))
+        write_ok = self._workflow_write_allowed()
+        if hasattr(self, "details_btn"):
+            self.details_btn.setEnabled(bool(codes) and write_ok)
+        action_perms = (
+            ("canRelookup", True), ("canWriteInventory", True),
+            ("canWriteInventory", True), ("canDeleteInventory", True),
+        )
+        for idx, btn in enumerate(getattr(self, "action_buttons", [])):
+            key, default = (action_perms[idx] if idx < len(action_perms)
+                            else ("canWriteInventory", True))
+            btn.setEnabled(bool(codes) and write_ok
+                           and self._workflow_perm(key, default))
         if hasattr(self, "table_cat_combo"):
-            self.table_cat_combo.setEnabled(len(codes) == 1 or bool(codes))
+            self.table_cat_combo.setEnabled(bool(codes) and write_ok)
             if hasattr(self, "discontinued_check"):
-                self.discontinued_check.setEnabled(bool(codes))
+                self.discontinued_check.setEnabled(bool(codes) and write_ok)
 
     def _sync_selected_controls(self) -> None:
         codes = self.selected_codes()
@@ -872,6 +1798,8 @@ class InventoryMainWindow(QMainWindow):
 
     def process_scan(self, code: str) -> None:
         """Record one scanned/entered code (GUI thread)."""
+        if not self._workflow_write_ok("scan products"):
+            return
         code = idb.normalize_code(code)
         if not code:
             return
@@ -881,6 +1809,9 @@ class InventoryMainWindow(QMainWindow):
         if not idb.is_valid_gtin(code):
             self._log(f"{code}: warning — GTIN check digit failed "
                       f"(possible mis-scan); recording anyway")
+        if self.live_mode:
+            self._live_process_scan(code)
+            return
         existing = self.db.get(code)
         if self.inventory_audit_mode:
             if existing is None:
@@ -919,6 +1850,8 @@ class InventoryMainWindow(QMainWindow):
     # Selected-row actions
     # ------------------------------------------------------------------
     def _adjust_qty(self, delta: int) -> int:
+        if not self._workflow_guard("amend quantities", "canWriteInventory"):
+            return 0
         codes = self.selected_codes()
         if not codes:
             self._log("Select a product row first.")
@@ -993,6 +1926,8 @@ class InventoryMainWindow(QMainWindow):
         return deleted
 
     def _delete_selected(self) -> int:
+        if not self._workflow_guard("delete products", "canDeleteInventory"):
+            return 0
         codes = self.selected_codes()
         if not codes:
             self._log("Select a product row first.")
@@ -1011,16 +1946,24 @@ class InventoryMainWindow(QMainWindow):
         return self.delete_codes(codes)
 
     def _delete_product_from_dialog(self, upc: str):
+        if not self._workflow_guard("delete products", "canDeleteInventory"):
+            return False, "Your workflow role cannot delete products in this aisle."
         deleted = self.delete_codes([upc])
         if deleted:
             return True, "Deleted"
         return False, "This product is no longer in the database."
 
     def _refresh_selected(self) -> int:
+        if not self._workflow_guard("re-lookup products", "canRelookup"):
+            return 0
         codes = self.selected_codes()
         if not codes:
             self._log("Select at least one product row first.")
             return 0
+        if self.live_mode:
+            for code in codes:
+                self._live_relookup(code)
+            return len(codes)
         refreshed = 0
         for code in codes:
             row = self.refresh_code(code, log=False, refresh=False)
@@ -1032,6 +1975,9 @@ class InventoryMainWindow(QMainWindow):
         return refreshed
 
     def refresh_code(self, code: str, log: bool = True, refresh: bool = True):
+        if self.live_mode:
+            self._live_relookup(code)
+            return self.db.get(code)
         before = self.db.get(code)
         if before is None:
             if log:
@@ -1063,6 +2009,8 @@ class InventoryMainWindow(QMainWindow):
         return before
 
     def set_category_for_code(self, code: str, category: str) -> bool:
+        if not self._workflow_write_ok("edit categories"):
+            return False
         category = (category or "").strip()
         cats = self.category_reg.list_categories()
         if category and category not in cats:
@@ -1088,6 +2036,8 @@ class InventoryMainWindow(QMainWindow):
             self.set_category_for_code(code, category)
 
     def set_discontinued(self, codes: list[str], value) -> int:
+        if not self._workflow_write_ok("edit products"):
+            return 0
         flag = idb.coerce_flag_safe(value, "discontinued") if not isinstance(value, bool) \
             else (1 if value else 0)
         updated = 0
@@ -1151,6 +2101,9 @@ class InventoryMainWindow(QMainWindow):
                 pass
 
     def toggle_audit_mode(self) -> None:
+        if not self._workflow_perm("canAuditCatalog", True):
+            self._log("Workflow: audit catalog is not allowed for this account.")
+            return
         self.audit_mode = not self.audit_mode
         if self.audit_mode:
             self.inventory_audit_mode = False
@@ -1174,6 +2127,8 @@ class InventoryMainWindow(QMainWindow):
                       "(existing quantities increment).")
 
     def toggle_inventory_audit_mode(self) -> None:
+        if not self._workflow_guard("run audit inventory", "canAuditInventory"):
+            return
         self.inventory_audit_mode = not self.inventory_audit_mode
         if self.inventory_audit_mode:
             self.audit_mode = False
@@ -1276,6 +2231,8 @@ class InventoryMainWindow(QMainWindow):
     # Product details / manual add
     # ------------------------------------------------------------------
     def _save_product(self, upc: str, fields: dict, base_fields: dict | None = None):
+        if not self._workflow_write_ok("edit products"):
+            return False, "Your workflow role only has read access to this aisle."
         before = self.db.get(upc)
         if before is None:
             return False, "This product is no longer in the database."
@@ -1306,6 +2263,8 @@ class InventoryMainWindow(QMainWindow):
             categories=self.category_reg.list_categories())
 
     def show_details(self, code: str):
+        if not self._workflow_write_ok("edit products"):
+            return None
         dlg = self.build_details_dialog(code)
         if dlg is None:
             return None
@@ -1313,11 +2272,15 @@ class InventoryMainWindow(QMainWindow):
         return dlg
 
     def show_selected_details(self) -> None:
+        if not self._workflow_write_ok("edit products"):
+            return
         code = self.selected_code()
         if code:
             self.show_details(code)
 
     def manual_add_product(self, rec: dict):
+        if not self._workflow_write_ok("add products"):
+            return False, "Your workflow role only has read access to this aisle."
         upc = idb.normalize_code(str((rec or {}).get("upc") or ""))
         if not upc:
             return False, "Enter a UPC/EAN first."
@@ -1359,6 +2322,8 @@ class InventoryMainWindow(QMainWindow):
         return True, row
 
     def _open_manual_add(self):
+        if not self._workflow_write_ok("add products"):
+            return None
         dlg = ManualAddDialog(
             self, categories=self.category_reg.list_categories(),
             initial_upc=idb.normalize_code(self.scan_entry.text()),
@@ -1372,6 +2337,8 @@ class InventoryMainWindow(QMainWindow):
     # Undo history
     # ------------------------------------------------------------------
     def _show_undo_history(self):
+        if not self._workflow_guard("undo changes", "canWriteInventory"):
+            return None
         dlg = UndoHistoryDialog(self, self.db, on_undone=self._after_undo_history)
         self._undo_dialog = dlg
         dlg.setModal(True)
@@ -1387,6 +2354,9 @@ class InventoryMainWindow(QMainWindow):
     # Export
     # ------------------------------------------------------------------
     def _export_ui(self, kind: str) -> None:
+        if not self._workflow_perm("canExport", True):
+            self._log("Workflow: export is not allowed for this account.")
+            return
         rows = self.db.all_products()
         if not rows:
             self._log("Nothing to export - database is empty.")
@@ -1401,6 +2371,9 @@ class InventoryMainWindow(QMainWindow):
         self.export_to(path, kind)
 
     def export_to(self, path, kind: str) -> int:
+        if not self._workflow_perm("canExport", True):
+            self._log("Workflow: export is not allowed for this account.")
+            return 0
         kind = (kind or "").lower()
         rows = self.db.all_products()
         if not rows:
@@ -1554,7 +2527,7 @@ class InventoryMainWindow(QMainWindow):
         return dlg
 
     # ------------------------------------------------------------------
-    # Clearly-labelled stubs (no network calls)
+    # Clearly-labelled stubs (remaining later-wave tools; no network calls)
     # ------------------------------------------------------------------
     def _stub(self, key: str, title: str) -> str:
         message = f"{title}: not wired in PySide6 port yet (no network calls)."
@@ -1567,12 +2540,6 @@ class InventoryMainWindow(QMainWindow):
 
     def stub_category_changes(self) -> str:
         return self._stub("category_changes", "Category changes…")
-
-    def stub_workflow(self) -> str:
-        return self._stub("workflow", "Workflow…")
-
-    def stub_sync_data(self) -> str:
-        return self._stub("sync_data", "Sync Data…")
 
     def stub_copos_populate(self) -> str:
         return self._stub("copos_populate", "Populate from CoPOS…")
@@ -1587,6 +2554,16 @@ class InventoryMainWindow(QMainWindow):
         if self._db_closed:
             return
         self._db_closed = True
+        try:
+            self._live_refresh_timer.stop()
+        except Exception:
+            pass
+        agent = getattr(self, "cloud_agent", None)
+        if agent is not None:
+            try:
+                agent.stop(timeout=1.5)
+            except Exception:
+                pass
         try:
             self.db.close()
         except Exception:
@@ -1627,6 +2604,12 @@ def build_parser() -> argparse.ArgumentParser:
                         default=False,
                         help="opt-in: use the upstream online lookup chain "
                              "(network calls)")
+    parser.add_argument("--workflow-session", default=None,
+                        help="workflow session cache file path (default: "
+                             "apps/inventory/data/workflow-session.json)")
+    parser.add_argument("--cloud-config", default=None,
+                        help="cloud sync config file path (default: "
+                             "apps/inventory/data/cloud-sync.json)")
     return parser
 
 
@@ -1653,6 +2636,8 @@ def main(argv=None) -> int:
         spoilage_db_path=args.spoilage_db,
         lookup_provider=provider,
         offline=offline,
+        workflow_state_path=args.workflow_session,
+        cloud_config_path=args.cloud_config,
     )
     window.show()
     return app.exec()

@@ -283,11 +283,39 @@ class CoposMainWindow(QMainWindow):
     # ------------------------------------------------------------------ theme/widgets
     def _clear(self):
         while self.content_layout.count():
-            item = self.content_layout.takeAt(0)
-            widget = item.widget()
-            if widget is not None:
-                widget.setParent(None)
-                widget.deleteLater()
+            self._dispose_layout_item(self.content_layout.takeAt(0))
+
+    def _dispose_layout_item(self, item):
+        """Remove a content item and every widget nested inside its layouts."""
+        widget = item.widget()
+        if widget is not None:
+            widget.setParent(None)
+            widget.deleteLater()
+            return
+        layout = item.layout()
+        if layout is not None:
+            while layout.count():
+                self._dispose_layout_item(layout.takeAt(0))
+            layout.deleteLater()
+
+    def _bar_action(self, text, cmd):
+        """Wrap a retained bar command when its screen widgets are gone.
+
+        The Tk simulator keeps the previous screen's ``You Can:`` bar on main
+        menus; its callbacks bind ``StringVar``s that outlive the widgets.  In
+        Qt the widgets are destroyed with the screen, so a retained button must
+        not raise ``RuntimeError`` for a deleted C++ object.
+        """
+        def run():
+            try:
+                return cmd()
+            except RuntimeError as exc:
+                if "deleted" in str(exc).lower():
+                    self.set_status(
+                        f"[{text}] belongs to a previous screen — open that screen to use it.")
+                    return None
+                raise
+        return run
 
     def _set_bar(self, buttons, selected=None):
         while self.choice_layout.count():
@@ -308,7 +336,7 @@ class CoposMainWindow(QMainWindow):
                 "selected",
                 selected == text or (selected is None and i == 0 and opts.get("highlight", False)),
             )
-            btn = bar_button(f"[{text}]", cmd, selected=is_sel,
+            btn = bar_button(f"[{text}]", self._bar_action(text, cmd), selected=is_sel,
                              enabled=opts.get("state", "normal") != "disabled")
             self.choice_layout.addWidget(btn)
             self.choice_buttons.append((text, btn))
@@ -503,7 +531,9 @@ class CoposMainWindow(QMainWindow):
             self.content_layout.addLayout(prow)
             self.menu_command_edit.setFocus()
         self.content_layout.addStretch(1)
-        self._set_bar([])
+        # Tk's _render_options leaves the previous screen's You Can: bar in
+        # place (only the screens that call _set_bar replace it), so do not
+        # clear the choice bar here.
         self.set_status(status)
         self.refresh_store_label()
 
@@ -647,17 +677,17 @@ class CoposMainWindow(QMainWindow):
         self.screen = "database_menu"
         dispatch = {
             "4.1": self.show_items, "4.2": self.show_categories, "4.6": self.show_locations,
-            "4.7": lambda: self.show_scope(
-                "4.7) Units of Sale",
-                "CoPOS units of sale used by this simulator: EA (each), LBS (pounds), OZ.\n"
-                "Random-weight categories default to LBS; other items default to EA."),
             "4": self.show_main_menu, "0": self.show_main_menu, "back": self.show_main_menu,
         }
         options = [
             ("4.1", "*4.1) ITEM  — add / edit / query / merge / delete", self.show_items),
             ("4.2", "*4.2) ITEM CATEGORY  — add / edit / merge / delete", self.show_categories),
             ("4.6", "*4.6) IN-STORE LOCATION  — locations file", self.show_locations),
-            ("4.7", " 4.7) Units of Sale (EA / LBS / …)", dispatch["4.7"]),
+            ("4.7", " 4.7) Units of Sale (EA / LBS / …)",
+             lambda: self.show_scope(
+                 "4.7) Units of Sale",
+                 "CoPOS units of sale used by this simulator: EA (each), LBS (pounds), OZ.\n"
+                 "Random-weight categories default to LBS; other items default to EA.")),
         ]
         self._render_options(
             "4", "Database", options, dispatch,
@@ -1884,7 +1914,6 @@ class CoposMainWindow(QMainWindow):
         except Exception as exc:  # noqa: BLE001
             self.set_status(f"*** PRICING SAVE FAILED: {exc} ***")
             return None
-        self._price_code = code
         self.set_status(f"Pricing saved for {code}: cost={fmt_money(row_val(item, 'unit_cost')) or '-'} "
                         f"margin={fmt_num(row_val(item, 'margin')) or '-'} "
                         f"SRP={fmt_money(row_val(item, 'unit_srp')) or '-'} "
@@ -2170,7 +2199,7 @@ class CoposMainWindow(QMainWindow):
         daterow.addWidget(self.report_from_edit)
         daterow.addWidget(label("Thru:", FG, 10))
         daterow.addWidget(self.report_to_edit)
-        daterow.addWidget(bar_button("[Generate]", lambda: self._generate_from_entries()))
+        daterow.addWidget(bar_button("[Generate]", lambda: self.generate_report(self._report_kind)))
         daterow.addWidget(label(
             f"Report: {REPORT_TITLES.get(report, report)} (blank dates = latest sale date)",
             FG_DIM, 10))
@@ -2179,20 +2208,16 @@ class CoposMainWindow(QMainWindow):
 
         self.report_text = text_view(wrap=False, size=10)
         self.content_layout.addWidget(self.report_text, 1)
-        self._set_bar([("Generate", lambda: self._generate_from_entries(), {"selected": True}),
+        # Upstream Tk's Generate buttons ignore the From/Thru entries (they
+        # only pass the report kind; the entries seed the initial render).
+        self._set_bar([("Generate", lambda: self.generate_report(self._report_kind),
+                        {"selected": True}),
                        ("Back", self.show_main_menu), ("Main Menu", self.show_main_menu)])
         self._report_kind = report
         self.generate_report(report, date_from or None, date_to or None)
         self.set_status(f"Reports ready — {REPORT_TITLES.get(report, report)}. Use the buttons to switch reports; "
                         "dates optional (YYYY-MM-DD or MM/DD/YYYY).")
         self.refresh_store_label()
-
-    def _generate_from_entries(self):
-        return self.generate_report(
-            self._report_kind,
-            self.report_from_edit.text().strip() or None,
-            self.report_to_edit.text().strip() or None,
-        )
 
     def generate_report(self, kind: str, date_from: str | None = None,
                         date_to: str | None = None) -> str:
@@ -2298,7 +2323,8 @@ class CoposMainWindow(QMainWindow):
         if not self._writable("backing up the database"):
             return None
         path, _filter = QFileDialog.getSaveFileName(
-            self, "Backup CoPOS simulator database", "copos-sim-backup.db",
+            self, "Backup CoPOS simulator database",
+            os.path.basename(self.default_export_name("items")).replace(".TXT", "") + "-backup.db",
             "SQLite database (*.db);;All files (*)")
         if not path:
             return None

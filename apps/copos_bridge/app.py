@@ -266,8 +266,10 @@ def build_parser() -> argparse.ArgumentParser:
         prog="copos-bridge-qt", description="CoPOS Bridge — PySide6 desktop UI")
     parser.add_argument("--barcode-dir",
                         help="barcode-inventory databases folder or .db file")
-    parser.add_argument("--mapping-path", help="mapping JSON path")
-    parser.add_argument("--store-path", help="staging store SQLite path")
+    parser.add_argument("--mapping-path", "--mapping", dest="mapping_path",
+                        help="mapping JSON path (also accepts upstream --mapping)")
+    parser.add_argument("--store-path", "--store", dest="store_path",
+                        help="staging store SQLite path (also accepts upstream --store)")
     parser.add_argument("--copos-db", help="CoPOS SQLite items DB for the Amend tab")
     parser.add_argument("--data-dir", default=str(HERE / "data"),
                         help="writable data dir for store/mapping copies "
