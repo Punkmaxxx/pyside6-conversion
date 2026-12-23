@@ -1,0 +1,5 @@
+# writable runtime data (store/mapping/demo copies/export output)
+data/
+copos-out/
+__pycache__/
+*.pyc
