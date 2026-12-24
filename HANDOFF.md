@@ -1,10 +1,11 @@
 # Handoff — PySide6 conversion repo
 
-State as of 2026-12-24 (parity gaps closed; **367 tests green**; port-back and
+State as of 2026-12-24 (parity gaps closed; **373 tests green**; port-back and
 monorepo sync landed; Linux `.deb` 0.2.0 packaging landed; Windows deferred;
 desktop typography now follows GNOME font family/point size/text-scaling;
 latest GUI wave adds bulk actions, expiry dashboard, inline edits, compact
-dropdown toolbars and shared Settings dialog with dark/light/system theme).
+dropdown toolbars, shared Settings dialog with dark/light/system theme, tuned
+dark-mode contrast, compact spoilage header, and collapsible activity logs).
 
 ## What is done
 
@@ -31,23 +32,23 @@ dropdown toolbars and shared Settings dialog with dark/light/system theme).
 - Four ports under `apps/` reuse upstream data modules read-only (never modify
   `../barcode-inventory`, `../spoilage-tracker`, `../copos-sim`,
   `../copos-bridge`):
-  - `apps/spoilage/` — 52 tests; parity complete (workflow perms/UI, recipients
+  - `apps/spoilage/` — 53 tests; parity complete (workflow perms/UI, recipients
     cloud schedule, email/sync workers, scheduler, final sync, stock parity)
     plus painted expiry dashboard cards, multi-select bulk actions, inline
-    settings dialog.
-  - `apps/inventory/` — 186 tests; registry, All databases view, background
+    settings dialog, compact two-row header, collapsible activity log.
+  - `apps/inventory/` — 188 tests; registry, All databases view, background
     lookup queue + resume/status, details with image/GS1, undo, audit catalog +
     inventory override, Move to: bulk move to another aisle DB, inline Category
     cell editor + multi-select category combo, inline SRP/Cost/Qty editing,
     bulk discontinued/export-selected/category actions, compact dropdown
-    toolbar, settings dialog, price batches, category changes,
+    toolbar, settings dialog, collapsible activity log, price batches, category changes,
     CoPOS populate, manage categories, full data-quality UI (+ cloud edit
     enqueue), workflow, Sync Data, Live Mode, local-mode CloudAgent event/status/
     refresh wiring + exit merge.
   - `apps/copos_sim/` — 39 tests; parity audit complete (blue terminal UI) plus
     item-list multi-select delete/CSV export.
-  - `apps/copos_bridge/` — 39 tests; parity audit complete incl. XLSX test + click-sort tables + atomic Amend status + drag-drop Import/help + Settings dialog.
-- `tests/` — 51 tests: suite framework (33), shared workflow UI (14),
+  - `apps/copos_bridge/` — 40 tests; parity audit complete incl. XLSX test + click-sort tables + atomic Amend status + drag-drop Import/help + Settings dialog + collapsible activity log + theme-aware Amend banner.
+- `tests/` — 53 tests: suite framework (35), shared workflow UI (14),
   cross-app integration (4 via `tests/_helpers/port_ops.py`).
 - Docs: `README.md`, `docs/PORTING.md` (merge-back/packaging plan),
   `docs/PARITY.md` (matrix + gaps), `docs/GUI_FEATURE_IDEAS.md`.

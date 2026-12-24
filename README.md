@@ -13,13 +13,13 @@ monorepos (2026-12-24). Staging remains the reference/regression baseline.
 
 | App | Port | Upstream data layer (read-only) | Tests |
 |---|---|---|---|
-| Spoilage Tracker | `apps/spoilage/` | `../spoilage-tracker` (`spoilage_db`, `inventory_parity`, `spoilage_mail`, `spoilage_sync`, `workflow_client`) | **52/52** |
-| Barcode Inventory scanner | `apps/inventory/` | `../barcode-inventory` (`inventory_db`, `data_quality`, `spoilage_bridge`, `workflow_client`, `cloud_sync`, `cloud_agent`) | **186/186** |
+| Spoilage Tracker | `apps/spoilage/` | `../spoilage-tracker` (`spoilage_db`, `inventory_parity`, `spoilage_mail`, `spoilage_sync`, `workflow_client`) | **53/53** |
+| Barcode Inventory scanner | `apps/inventory/` | `../barcode-inventory` (`inventory_db`, `data_quality`, `spoilage_bridge`, `workflow_client`, `cloud_sync`, `cloud_agent`) | **188/188** |
 | CoPOS terminal simulator | `apps/copos_sim/` | `../copos-sim` (`copos_sim_db`, `copos_sources`) | **39/39** |
-| CoPOS file bridge | `apps/copos_bridge/` | `../copos-bridge` (`translator`, `normalize`, `copos_formats`, `store`, `backups`, optional `copos_amend`) | **39/39** |
-| Shared framework + workflow UI | `suiteqt/` → `tests/` | — | **47/47** (33 framework + 14 workflow UI) |
+| CoPOS file bridge | `apps/copos_bridge/` | `../copos-bridge` (`translator`, `normalize`, `copos_formats`, `store`, `backups`, optional `copos_amend`) | **40/40** |
+| Shared framework + workflow UI | `suiteqt/` → `tests/` | — | **49/49** (35 framework + 14 workflow UI) |
 | Cross-app integration | `tests/test_integration.py` | all four ports chained end-to-end | **4/4** |
-| **Total** | | | **367/367 passing** |
+| **Total** | | | **373/373 passing** |
 
 Every suite runs headless (`QT_QPA_PLATFORM=offscreen`) against synthetic temp
 SQLite fixtures — no real store data, no network calls, no secrets. The
@@ -32,10 +32,10 @@ default to Qt while keeping `--legacy-tk` / `GROCERY_UI=tk` for one release:
 
 | Repo | Port package | Commit | Suites (data/Tk + Qt + suiteqt) |
 |---|---|---|---|
-| `barcode-inventory` | `inventory_qt/` | `0e3e7b5` + GUI wave | 172 + 186 + 51 |
-| `spoilage-tracker` | `spoilage_qt/` | `d0853fc` + GUI wave | 58 + 52 + 51 |
-| `copos-sim` | `copos_sim_qt/` | `c7bc593` + GUI wave | 42 + 39 + 51 |
-| `copos-bridge` | `copos_bridge_qt/` | `63ac2e0` + GUI wave | 56 + 39 + 51 |
+| `barcode-inventory` | `inventory_qt/` | `0e3e7b5` + GUI wave | 172 + 188 + 53 |
+| `spoilage-tracker` | `spoilage_qt/` | `d0853fc` + GUI wave | 58 + 53 + 53 |
+| `copos-sim` | `copos_sim_qt/` | `c7bc593` + GUI wave | 42 + 39 + 53 |
+| `copos-bridge` | `copos_bridge_qt/` | `63ac2e0` + GUI wave | 56 + 40 + 53 |
 
 **GUI feature wave (2026-12-24):** multi-select bulk actions (#11), expiry
 dashboard cards (#14), inline price/quantity editing (#16), compact dropdown
@@ -45,16 +45,19 @@ SettingsDialog) and `suiteqt.widgets.InlineEditDelegate` / `menu_button` /
 `add_menu_action` are shared across the four apps; inventory and spoilage
 toolbars are now grouped dropdown sets; spoilage adds painted 7-day bars,
 red-flag and waste-trend cards with click-to-filter; CoPOS Sim item list
-supports multi-select delete/CSV export.
+supports multi-select delete/CSV export. **Readability/space polish:** brighter
+dark-mode secondary/disabled text, theme-registered pill/row-tint colors that
+swap live (`register_theme_variants`), compact spoilage two-row header, and a
+collapsible Activity Log (**Hide log / Show log**, persisted in QSettings) in
+inventory, spoilage and bridge.
 
-Monorepos synced and audited: `grocerystack` `cc63e8c` (all four apps, all Qt
-suites plus web 112/112); `groceryslim` `8ba3aad` (POS-free: CoPOS populate
-excluded, POS-free overrides under `slim-overrides/`, inventory 163 + 44,
-spoilage 58 + 48 + 44, slim web 86/86; packaging 13 + 10 tests). Upstream
-follow-up commits `a5abe55`/`ca21c4c` add packaged-install path env overrides
-(`BARCODE_DB_DIR`, `BARCODE_SYNC_CONFIG`, `WORKFLOW_SESSION_PATH`,
-`SPOILAGE_MAIL_CONFIG`, `SPOILAGE_SYNC_CONFIG`, `SPOILAGE_STORE`,
-`SPOILAGE_REFERENCE_DIR`, `SPOILAGE_CLOUD_CONFIG`).
+Monorepos synced and audited: `grocerystack` (all four apps, all Qt suites plus
+web 112/112); `groceryslim` (POS-free: CoPOS populate excluded, POS-free
+overrides under `slim-overrides/`, Qt suites 168 inventory + 53 spoilage + 52
+suiteqt, slim web 86/86; packaging 13 + 10 tests). Packaged-install path env
+overrides are shared with upstream (`BARCODE_DB_DIR`, `BARCODE_SYNC_CONFIG`,
+`WORKFLOW_SESSION_PATH`, `SPOILAGE_MAIL_CONFIG`, `SPOILAGE_SYNC_CONFIG`,
+`SPOILAGE_STORE`, `SPOILAGE_REFERENCE_DIR`, `SPOILAGE_CLOUD_CONFIG`).
 
 Git history (staging): `ef9352b` initial ports → `442dacb` parity wave 1 →
 `bca2d39` wave 2a modules → `b990259` wave 2b (inventory app-core wiring +
@@ -71,7 +74,7 @@ cd pyside6-conversion
 ./run.sh copos-sim              # blue-screen terminal simulator (use --demo to seed)
 ./run.sh copos-bridge           # Export → CoPOS / Import ← CoPOS / Amend CoPOS DB tabs
 
-./scripts/run_tests.sh          # all 353 tests offscreen
+./scripts/run_tests.sh          # all 373 tests offscreen
 ```
 
 Each app accepts `--help` for DB/path flags. The shared venv `.venv/` (Python

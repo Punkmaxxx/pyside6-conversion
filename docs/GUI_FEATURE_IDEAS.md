@@ -21,8 +21,11 @@ Sync ▾ / Product ▾ / Tools ▾ / Categories ▾ / Audit ▾ / Columns ▾ + 
 spoilage Entries ▾ / Email ▾ / Data ▾ / Columns ▾), 20 shared Settings dialog
 (`suiteqt/preferences.py`: theme light/dark/system, table font size, default
 aisle, auto-refresh interval, confirm-before-delete, auto-sync and scheduled
-email toggles; Help → Settings…, Ctrl+,). Remaining ideas below are available
-for later waves.
+email toggles; Help → Settings…, Ctrl+,). **Readability/space polish:**
+brighter dark-mode secondary/disabled text, theme-registered pill/row-tint
+colors swapping live, compact spoilage two-row header, and collapsible
+Activity Logs (**Hide log / Show log**, persisted in QSettings) in inventory,
+spoilage and bridge. Remaining ideas below are available for later waves.
 
 ## Quick wins (hours each, high payoff)
 
@@ -48,10 +51,13 @@ for later waves.
    helper or frameless `QLabel` overlay) for "Saved 3 units", "Synced",
    "Invalid GTIN" instead of only the activity log; keeps the log for audit
    detail while the screen gives instant feedback.
-7. **Native dark mode toggle** (follow OS `QStyleHints.colorScheme()` or a
+7. ✅ **Native dark mode toggle** (follow OS `QStyleHints.colorScheme()` or a
    manual switch persisted in QSettings). Both palettes already exist in Tk;
    re-expressing the suite QSS as light/dark variants is mechanical. Good for
-   back-room/evening use.
+   back-room/evening use. (Implemented via the shared Settings dialog theme
+   field `light/dark/system`; palettes, status pills, row tints and inline
+   labels swap live; dark secondary/disabled text contrast tuned for
+   readability.)
 8. **High-DPI ready** (Qt 6 automatic). Just ensure icons/screenshots use SVG
    or `@2x` assets; helps the Windows port immediately (no manual scaling hacks
    as in Tk).
