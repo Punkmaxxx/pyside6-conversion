@@ -1,14 +1,15 @@
 # Grocery Suite — PySide6 Conversion
 
 Staging repo for porting the Grocery Suite desktop apps from Tkinter to
-**PySide6 (Qt 6 Widgets)**. The four original desktop apps are rebuilt as Qt
+**PySide6 (Qt 6 Widgets)**. The four original desktop apps were rebuilt as Qt
 UIs in `apps/` while **reusing the untouched upstream data/logic modules
-read-only** — no existing repo is modified, forked, or synced from here.
+read-only**, then ported back into their upstream repos and synced into both
+monorepos (2026-12-24). Staging remains the reference/regression baseline.
 
 > Repo: `github.com/Punkmaxxx/pyside6-conversion` (public). License:
 > AGPL-3.0-or-later.
 
-## Current status (verified December 23, 2026)
+## Current status (verified December 24, 2026)
 
 | App | Port | Upstream data layer (read-only) | Tests |
 |---|---|---|---|
@@ -21,13 +22,30 @@ read-only** — no existing repo is modified, forked, or synced from here.
 | **Total** | | | **319/319 passing** |
 
 Every suite runs headless (`QT_QPA_PLATFORM=offscreen`) against synthetic temp
-SQLite fixtures — no real store data, no network calls, no secrets. All four
-upstream repos remain clean/unchanged.
+SQLite fixtures — no real store data, no network calls, no secrets. The
+upstream data modules remain unchanged.
 
-Git history: `ef9352b` initial ports → `442dacb` parity wave 1 → `bca2d39`
-wave 2a modules → `b990259` wave 2b (inventory app-core wiring + all-databases
-+ lookup queue + image/GS1 details + Move to / inline category editor /
-CloudAgent wiring). See `git log`.
+**Port-back landed (2026-12-24).** Each port now lives in its upstream repo as
+a sibling package with a vendored byte-identical `suiteqt/` copy, and the app
+launchers (`scanner_app.py`, `spoilage_app.py`, `sim_app.py`, `bridge_app.py`)
+default to Qt while keeping `--legacy-tk` / `GROCERY_UI=tk` for one release:
+
+| Repo | Port package | Commit | Suites (data/Tk + Qt + suiteqt) |
+|---|---|---|---|
+| `barcode-inventory` | `inventory_qt/` | `69294bb` | 171 + 174 + 36 |
+| `spoilage-tracker` | `spoilage_qt/` | `82aa5cc` | 57 + 42 + 36 |
+| `copos-sim` | `copos_sim_qt/` | `c76f830` | 42 + 33 + 36 |
+| `copos-bridge` | `copos_bridge_qt/` | `0b8e231` | 56 + 34 + 36 |
+
+Monorepos synced and audited: `grocerystack` `e3d0df0` (all four apps, all Qt
+suites plus web 112/112); `groceryslim` `d259f8c` (POS-free: CoPOS populate
+excluded, POS-free overrides under `slim-overrides/`, inventory 168 + 154 + 35,
+spoilage 57 + 42 + 35, slim web 86/86).
+
+Git history (staging): `ef9352b` initial ports → `442dacb` parity wave 1 →
+`bca2d39` wave 2a modules → `b990259` wave 2b (inventory app-core wiring +
+all-databases + lookup queue + image/GS1 details + Move to / inline category
+editor / CloudAgent wiring) → final finalization docs commit. See `git log`.
 
 ## Quick start
 
@@ -95,8 +113,11 @@ Upstream repos are found as siblings of this folder; override with env
   `copos_amend.py` (tab disables if absent). CoPOS sim deliberate deviations are
   documented in `apps/copos_sim/README.md` (native dialogs covered via methods,
   price-override input extra, layout approximations).
-- No `--shot` screenshot helper; packaging and porting the ports back into
-  upstream repos / monorepos are next (see `docs/PORTING.md`).
+- No `--shot` screenshot helper in staging (upstream spoilage/inventory Qt
+  apps include it). **Port-back and monorepo sync are done**; remaining work is
+  packaging (Ubuntu `.deb` PySide6 runtime/data-root split, first-run wizard,
+  Windows PyInstaller onedir + Inno Setup CI) and retiring the Tk escape hatch
+  after field sign-off (see `docs/PORTING.md`).
 
 ## Parity & integration verification
 
@@ -117,5 +138,7 @@ Upstream repos are found as siblings of this folder; override with env
   no real store data, secrets, emails, or absolute local paths.
 - Runtime data lives in ignored `apps/*/data/`; `.gitignore` covers `*.db`,
   `**/data/`, `.venv`, `__pycache__`, `**/results/`.
-- No tests/app starts hit the network. Upstream repos remain owned by their
-  originals; only `suiteqt` + app UI code live here.
+- No tests/app starts hit the network. Upstream data modules remain owned by
+  their originals; the same Qt UI code now also lives in each upstream repo
+  (plus `suiteqt/`) as the port-back result, and this staging repo stays as the
+  reference suite.

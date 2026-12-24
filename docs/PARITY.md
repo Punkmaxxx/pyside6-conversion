@@ -99,8 +99,15 @@ shows a category dropdown; Escape cancels; selection commits via
 Remaining gaps for handoff:
 - Online lookup and image fetching are opt-in (`--online` / injected
   provider/`fetch_image`); offline default.
-- No `--shot` screenshot helper / packaging here (handled by monorepos). See
-  `apps/inventory/README.md`.
+- No `--shot` screenshot helper in staging (upstream spoilage/inventory Qt
+  apps include it). See `apps/inventory/README.md`.
+
+**Ported (2026-12-24):** all parity gaps above (cloud-agent wiring, Move to
+bulk/inline category editor, price batches, category changes, DQ cloud enqueue,
+etc.) are closed in staging and landed in `barcode-inventory` (`69294bb`),
+`spoilage-tracker` (`82aa5cc`), `copos-sim` (`c76f830`) and `copos-bridge`
+(`0b8e231`), then synced to `grocerystack` `e3d0df0` and `groceryslim`
+`d259f8c`. Remaining work is packaging (see `docs/PORTING.md`).
 
 ## CoPOS Simulator (`apps/copos_sim`, 33 tests) — audit complete
 

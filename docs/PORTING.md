@@ -45,6 +45,24 @@ suites (inventory 171, spoilage 57, copos-sim 42, copos-bridge 55+1 = 56) contin
 guard the shared logic on every run, and the ports can demonstrate the future
 integration contract (UI package + data package) without fork drift.
 
+## Port-back status (2026-12-24 — done)
+
+The plan below has been executed for all four apps: `inventory_qt/`,
+`spoilage_qt/`, `copos_sim_qt/` and `copos_bridge_qt/` live in their upstream
+repos next to the untouched data modules, each with a byte-identical vendored
+`suiteqt/` (including `suiteqt/tests/`), and the launchers (`scanner_app.py`,
+`spoilage_app.py`, `sim_app.py`, `bridge_app.py`) default to Qt with the
+`--legacy-tk` / `GROCERY_UI=tk` escape hatch for one release. Upstream commits:
+`barcode-inventory` `69294bb`, `spoilage-tracker` `82aa5cc`, `copos-sim`
+`c76f830`, `copos-bridge` `0b8e231`. Monorepos synced/audited: `grocerystack`
+`e3d0df0`; `groceryslim` `d259f8c` (POS-free: CoPOS populate dialog/test
+excluded by name, POS-free overrides in `slim-overrides/`, refreshed CoPOS-free
+README resolutions). Upstream test totals: inventory 171 data/Tk + 174 Qt + 36
+suiteqt, spoilage 57 + 42 + 36, copos-sim 42 + 33 + 36, copos-bridge 56 + 34 +
+36; stack web 112/112; slim inventory 168 + 154 + 35, spoilage 57 + 42 + 35,
+slim web 86/86. Remaining: packaging (Ubuntu `.deb` PySide6 runtime/data-root
+split + first-run wizard, Windows onedir + Inno Setup CI), then retire Tk.
+
 ## Integration path (when originals convert to PySide6)
 
 1. **Retire the Tk UI in small steps.** Move a port's UI files into its upstream

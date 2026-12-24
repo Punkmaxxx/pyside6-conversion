@@ -6,7 +6,7 @@ read-only while the original repos are untouched.  Resolution order for a repo:
 1. explicit ``override`` path (CLI flag / test fixture)
 2. environment variable (INVENTORY_REPO, SPOILAGE_REPO, COPOS_SIM_REPO,
    COPOS_BRIDGE_REPO)
-3. sibling directory next to this repo (parent of ``pyside6-conversion``):
+3. sibling directory next to this repo (in its parent directory):
    ``barcode-inventory``, ``spoilage-tracker``, ``copos-sim``, ``copos-bridge``
 
 Set ``SUITE_ROOT`` to point the sibling lookup elsewhere.
@@ -37,7 +37,7 @@ def suite_root() -> Path:
     env = os.environ.get("SUITE_ROOT")
     if env:
         return Path(env).expanduser().resolve()
-    # .../pyside6-conversion/suiteqt/upstream.py -> .../<sandbox>
+    # .../<repo>/suiteqt/upstream.py -> .../<parent containing the suite repos>
     return Path(__file__).resolve().parent.parent.parent
 
 
@@ -54,7 +54,7 @@ def repo_dir(name: str, override: str | Path | None = None) -> Path:
     if not path.is_dir():
         raise RuntimeError(
             f"Upstream repo '{REPO_DIRS[name]}' not found at {path}. "
-            f"Place it beside pyside6-conversion, set {ENV_VARS[name]}, or pass the repo path.")
+            f"Place it beside this repo, set {ENV_VARS[name]}, or pass the repo path.")
     return path
 
 

@@ -1,6 +1,7 @@
 # Handoff — PySide6 conversion repo
 
-State as of 2026-12-24 (parity gaps closed; 319 tests green; port-back pending).
+State as of 2026-12-24 (parity gaps closed; 319 tests green; port-back and
+monorepo sync landed; packaging pending).
 
 ## What is done
 
@@ -26,25 +27,35 @@ State as of 2026-12-24 (parity gaps closed; 319 tests green; port-back pending).
 - Docs: `README.md`, `docs/PORTING.md` (merge-back/packaging plan),
   `docs/PARITY.md` (matrix + gaps), `docs/GUI_FEATURE_IDEAS.md`.
 
-## Verify
+## Port-back landed (2026-12-24)
 
-```bash
-cd pyside6-conversion
-./scripts/run_tests.sh        # 319 tests, offscreen, no network
-# GUI smoke:
-./run.sh spoilage   # or inventory / copos-sim / copos-bridge
-```
-
-Venv: `.venv/bin/python` (Python 3.14, PySide6 6.12.1). Upstream repos are
-siblings; override with `INVENTORY_REPO` / `SPOILAGE_REPO` / `COPOS_SIM_REPO` /
-`COPOS_BRIDGE_REPO` / `SUITE_ROOT`.
+- Upstream commits: `barcode-inventory` `69294bb` (`inventory_qt/`) +
+  `suiteqt/`, suites **171 data/Tk + 174 Qt + 36 suiteqt**; `spoilage-tracker`
+  `82aa5cc` (`spoilage_qt/`) + `suiteqt/`, **57 + 42 + 36**; `copos-sim`
+  `c76f830` (`copos_sim_qt/`) + `suiteqt/`, **42 + 33 + 36**; `copos-bridge`
+  `0b8e231` (`copos_bridge_qt/`) + `suiteqt/`, **56 + 34 + 36**.
+- Launchers `scanner_app.py` / `spoilage_app.py` / `sim_app.py` /
+  `bridge_app.py` dispatch to the Qt `main()` by default, keep every existing
+  CLI flag/default, and retain the Tk UI via `--legacy-tk` or
+  `GROCERY_UI=tk` / `tkinter` (PySide6 import failure warns and falls back).
+  Repo defaults point at each repo's own `databases/`, config JSONs, `data/`
+  and sibling repos (via `suiteqt.upstream`).
+- Upstream data/logic modules are untouched.
+- Monorepos synced and audited: `grocerystack` `e3d0df0` (all apps + web
+  112/112); `groceryslim` `d259f8c` (POS-free: desktop CoPOS populate dialog +
+  test excluded by name, POS-free overrides under `slim-overrides/` and
+  refreshed CoPOS-free README resolutions; inventory 168 + 154 + 35, spoilage
+  57 + 42 + 35, slim web 86/86).
 
 ## Remaining for finalization / merge
 
-1. Optional polish: online lookup/image fetch stay opt-in by design; add
-   packaging/screenshots if desired.
-2. Port UI files back into upstream repos and sync `grocerystack` /
-   `groceryslim`, rebuild `.deb`, set Windows CI (follow `docs/PORTING.md`).
+1. Packaging: Ubuntu `.deb` PySide6 runtime (distro packages or vendored
+   `PySide6-Essentials` + xcb/EGL libs) + `/opt` read-only code / XDG data-root
+   split + `groceryslim-setup --wizard/--diagnostics/--non-interactive`;
+   Windows PyInstaller onedir multi-EXE + per-user Inno Setup + Windows CI
+   (follow `docs/PORTING.md`).
+2. Retire the Tk escape hatch and Tk UI modules after field sign-off.
+3. Optional polish: online lookup/image fetch stay opt-in by design.
 
 ## Rules
 
