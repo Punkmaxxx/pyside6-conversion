@@ -1,6 +1,6 @@
 # Handoff — PySide6 conversion repo
 
-State as of 2026-12-24 (parity gaps closed; 352 tests green; port-back and
+State as of 2026-12-24 (parity gaps closed; 353 tests green; port-back and
 monorepo sync landed; Linux `.deb` 0.2.0 packaging landed; Windows deferred;
 desktop typography now follows GNOME font family/point size/text-scaling).
 
@@ -25,7 +25,7 @@ desktop typography now follows GNOME font family/point size/text-scaling).
 - Four ports under `apps/` reuse upstream data modules read-only (never modify
   `../barcode-inventory`, `../spoilage-tracker`, `../copos-sim`,
   `../copos-bridge`):
-  - `apps/spoilage/` — 48 tests; parity complete (workflow perms/UI, recipients
+  - `apps/spoilage/` — 49 tests; parity complete (workflow perms/UI, recipients
     cloud schedule, email/sync workers, scheduler, final sync, stock parity).
   - `apps/inventory/` — 183 tests; registry, All databases view, background
     lookup queue + resume/status, details with image/GS1, undo, audit catalog +
