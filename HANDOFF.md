@@ -43,7 +43,15 @@ desktop typography now follows GNOME font family/point size/text-scaling).
 
 ## Port-back landed (2026-12-24)
 
-- Latest workflow polish commits: `barcode-inventory` `ec1d479`,
+- Sticky/seam + Spoilage UX fixes: `barcode-inventory` `0e3e7b5`,
+  `spoilage-tracker` `d0853fc`, `copos-sim` `c7bc593`, `copos-bridge`
+  `63ac2e0`; suites **172 + 183 + 45**, **58 + 49 + 45**, **42 + 37 + 45**,
+  **56 + 39 + 45**. Monorepos synced: `grocerystack` `cc63e8c`,
+  `groceryslim` `8ba3aad`. Fixes: sticky first-column overlay only appears
+  after horizontal scrolling (no header/selection seam at offset 0);
+  Spoilage right-click row menu adds Details/Edit/Thrown away/Delete and
+  selects the clicked row; Send email asks for confirmation with recipients.
+- Earlier workflow polish commits: `barcode-inventory` `ec1d479`,
   `spoilage-tracker` `f23b200`, `copos-sim` `9815094`, `copos-bridge`
   `6ae3e3c`; suites **172 + 183 + 45**, **58 + 48 + 45**, **42 + 37 + 45**,
   **56 + 39 + 45**. Monorepos synced: `grocerystack` `9a0c96a`,
