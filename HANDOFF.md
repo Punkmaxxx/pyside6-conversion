@@ -11,7 +11,9 @@ desktop typography now follows GNOME font family/point size/text-scaling).
   `SUITEQT_UI_FONT`/`SUITEQT_MONO_FONT`/`SUITEQT_FONT_PT`/`SUITEQT_FONT_SCALE`),
   models, widgets, scan burst
   filter, dialogs, QThread workers, full workflow UI (login/inbox/tasks/
-  activity/users/access log), upstream repo loader.
+  activity/users/access log), upstream repo loader. Inventory main toolbar is
+  compact: discontinued only in edit dialog, no qty +/-1 or Tools dropdown,
+  search/category/re-lookup/delete share one row, all tools direct buttons.
 - Four ports under `apps/` reuse upstream data modules read-only (never modify
   `../barcode-inventory`, `../spoilage-tracker`, `../copos-sim`,
   `../copos-bridge`):
