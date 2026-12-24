@@ -32,14 +32,14 @@ default to Qt while keeping `--legacy-tk` / `GROCERY_UI=tk` for one release:
 
 | Repo | Port package | Commit | Suites (data/Tk + Qt + suiteqt) |
 |---|---|---|---|
-| `barcode-inventory` | `inventory_qt/` | `a5abe55` | 172 + 174 + 36 |
-| `spoilage-tracker` | `spoilage_qt/` | `ca21c4c` | 58 + 42 + 36 |
-| `copos-sim` | `copos_sim_qt/` | `c76f830` | 42 + 33 + 36 |
-| `copos-bridge` | `copos_bridge_qt/` | `0b8e231` | 56 + 34 + 36 |
+| `barcode-inventory` | `inventory_qt/` | `0d661f1` | 172 + 179 + 40 |
+| `spoilage-tracker` | `spoilage_qt/` | `9440a94` | 58 + 45 + 40 |
+| `copos-sim` | `copos_sim_qt/` | `dfb4d34` | 42 + 35 + 40 |
+| `copos-bridge` | `copos_bridge_qt/` | `991c871` | 56 + 36 + 40 |
 
-Monorepos synced and audited: `grocerystack` `0af6a4e` (all four apps, all Qt
-suites plus web 112/112); `groceryslim` `49257b1` (POS-free: CoPOS populate
-excluded, POS-free overrides under `slim-overrides/`, inventory 169 + 154 + 35,
+Monorepos synced and audited: `grocerystack` `d08f1a2` (all four apps, all Qt
+suites plus web 112/112); `groceryslim` `ee2e215` (POS-free: CoPOS populate
+excluded, POS-free overrides under `slim-overrides/`, inventory 159 + 39,
 spoilage 58 + 42 + 35, slim web 86/86; packaging 13 + 10 tests). Upstream
 follow-up commits `a5abe55`/`ca21c4c` add packaged-install path env overrides
 (`BARCODE_DB_DIR`, `BARCODE_SYNC_CONFIG`, `WORKFLOW_SESSION_PATH`,
