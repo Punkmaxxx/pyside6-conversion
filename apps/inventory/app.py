@@ -9,17 +9,18 @@ network.
 
 Implemented: labeled database registry dropdown + New/Edit databases, live
 stats, scan row (keyboard-wedge via suiteqt.scan.ScannerBurstFilter) with a
-pluggable lookup provider, search, sortable product table with lookup/manual/
-discontinued/stock warnings, activity log, selection-dependent actions,
-product details dialog (validation, stock mismatch warning, flags, CAS
-base_fields save, delete with confirm), manual add, undo history, export
-CSV/JSON, Audit catalog marks + Anomalies popup, Audit inventory 3-stage
-override dialog with spoilage dated stock + deep link, and a minimal data
-quality dialog.  Workflow UI (shared ``suiteqt.workflow_ui``) with per-aisle
+pluggable lookup provider, background per-database FIFO lookup queue (persisted
+pending markers + resume on startup), search, sortable product table with
+lookup/manual/discontinued/stock warnings, activity log, selection-dependent
+actions, product details dialog (validation, stock mismatch warning, flags, CAS
+base_fields save, delete with confirm, GS1 lookup + optional product image
+thumbnail), manual add, undo history, export CSV/JSON, Audit catalog marks +
+Anomalies popup, Audit inventory 3-stage override dialog with spoilage dated
+stock + deep link, a rich data quality dialog, and an All databases read-only
+combined view.  Workflow UI (shared ``suiteqt.workflow_ui``) with per-aisle
 identity permissions, Sync Data dialog and Live Mode (cloud mirror DB) are
-wired through injectable clients/cloud ops.  Price batches / category changes /
-CoPOS populate / manage categories remain clearly-labelled stubs (logged, no
-network).
+wired through injectable clients/cloud ops; Price batches / category changes /
+CoPOS populate / manage categories open real PySide6 dialogs/windows.
 """
 from __future__ import annotations
 
@@ -41,8 +42,8 @@ for _path in (str(HERE), str(REPO)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-from PySide6.QtCore import Qt, QTimer  # noqa: E402
-from PySide6.QtGui import QAction, QKeySequence  # noqa: E402
+from PySide6.QtCore import Qt, QTimer, QUrl  # noqa: E402
+from PySide6.QtGui import QAction, QDesktopServices, QKeySequence  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
     QCheckBox,
@@ -80,20 +81,28 @@ from suiteqt.widgets import (  # noqa: E402
 from bridge import UPSTREAM_DIR, cloud_sync, dq, idb, spoilage_bridge  # noqa: E402
 from bridge import workflow_client as wf_client  # noqa: E402
 import suiteqt.workflow_ui as workflow_ui  # noqa: E402
+from category_manage import (  # noqa: E402
+    delete_category as _manage_delete_category,
+    local_category_usage_counts as _manage_usage_counts,
+    open_manage_categories_dialog,
+    rename_category as _manage_rename_category,
+)
 from cloud_ui import (  # noqa: E402
     LiveConflictDialog,
     LiveInventoryDB,
     SyncDataDialog,
 )
+from copos_populate_qt import open_copos_populate_dialog  # noqa: E402
 from dialogs import (  # noqa: E402
     AuditAnomaliesDialog,
-    DataQualityDialog,
     EditDatabasesDialog,
     InventoryAuditDialog,
     ManualAddDialog,
     ProductDetailsDialog,
     UndoHistoryDialog,
+    default_fetch_image,
 )
+from dq_ui import open_data_quality_dialog  # noqa: E402
 from models import (  # noqa: E402
     DEFAULT_SPOILAGE_BASE_URL,
     build_spoilage_check_link,
@@ -103,13 +112,21 @@ from models import (  # noqa: E402
     spoilage_check_args,
     table_columns,
 )
+from workflow_tools import (  # noqa: E402
+    open_category_changes_window,
+    open_price_batches_window,
+)
 
+ALL_DATABASES_LABEL = "All databases"
+
+# Tool identifiers + menu labels (wired to real dialogs/windows in the port).
 STUB_TOOLS = (
     ("price_batches", "Price batches…"),
     ("category_changes", "Category changes…"),
     ("copos_populate", "Populate from CoPOS…"),
     ("manage_categories", "Manage categories…"),
 )
+TOOLS = STUB_TOOLS
 
 
 def offline_lookup_provider(code: str):
@@ -159,13 +176,20 @@ class InventoryMainWindow(QMainWindow):
                  spoilage_db_path=None, lookup_provider=None, offline: bool = True,
                  spoilage_base_url=None, open_link_callback=None,
                  workflow_client=None, workflow_state_path=None,
-                 cloud_config_path=None, cloud_api=None):
+                 cloud_config_path=None, cloud_api=None,
+                 copos_db_path=None, open_url_callback=None, fetch_image=None,
+                 lookup_retry_delay: float = 0.8, lookup_sleep=None):
         super().__init__()
         self.offline = bool(offline)
         self.lookup_provider = lookup_provider or offline_lookup_provider
         self.spoilage_db_path = spoilage_db_path
         self.spoilage_base_url = spoilage_base_url or DEFAULT_SPOILAGE_BASE_URL
         self.open_link_callback = open_link_callback
+        self.open_url_callback = open_url_callback
+        self._fetch_image = fetch_image
+        self.copos_db_path = copos_db_path
+        self.lookup_retry_delay = float(lookup_retry_delay)
+        self._lookup_sleep = lookup_sleep or time.sleep
         self._db_closed = False
         self.workflow_state_path = (Path(workflow_state_path) if workflow_state_path
                                     else HERE / "data" / "workflow-session.json")
@@ -213,6 +237,8 @@ class InventoryMainWindow(QMainWindow):
         self._last_scan = (None, 0.0)
         self.audit_mode = False
         self.inventory_audit_mode = False
+        self._all_databases_mode = False
+        self._all_rows: list[dict] = []
         self._audit_marks: dict[str, dict[str, set[str]]] = {}
         self._inventory_audit_popup = None
         self._edit_dialog = None
@@ -220,11 +246,23 @@ class InventoryMainWindow(QMainWindow):
         self._undo_dialog = None
         self._data_quality_dialog = None
         self._manual_add_dialog = None
+        self._price_batches_window = None
+        self._category_changes_window = None
+        self._sync_data_dialog = None
         self._sort_col: str | None = None
         self._sort_desc = False
         self._rows: list[dict] = []
         self.stub_log: list[str] = []
         self._last_spoilage_link = None
+
+        # ── Per-database FIFO lookup queue (persisted pending markers) ──
+        self._lookup_queue: queue.Queue = queue.Queue()
+        self._lookup_results: queue.Queue = queue.Queue()
+        self._pending_jobs: dict[str, dict[str, dict]] = {}
+        self._lookup_worker: threading.Thread | None = None
+        self._lookup_poll_timer = QTimer(self)
+        self._lookup_poll_timer.setInterval(120)
+        self._lookup_poll_timer.timeout.connect(self._poll_results)
 
         # ── Live Mode state (mirror DB + conflict/refresh state) ──
         self.live_mode = False
@@ -261,6 +299,12 @@ class InventoryMainWindow(QMainWindow):
         self._log(f"Ready. Database '{self.label}': {self.db_path}")
         self._log("Scan with the barcode reader, or type/paste a UPC and press Enter.")
         self.scan_entry.setFocus()
+        self._lookup_worker = threading.Thread(
+            target=self._queue_worker, daemon=True, name="lookup-queue")
+        self._lookup_worker.start()
+        self._lookup_poll_timer.start()
+        self._resume_pending_lookups()
+        self._update_queue_status()
 
     # ------------------------------------------------------------------
     # UI construction
@@ -298,6 +342,10 @@ class InventoryMainWindow(QMainWindow):
             f"background: {PAL['sidebar']}; color: {PAL['secondary']}; "
             "padding: 4px 10px; border-radius: 8px; font-size: 11px;")
         header.addWidget(self.stats_label)
+        self.queue_status_label = label("", "muted")
+        self.queue_status_label.setStyleSheet(
+            f"color: {PAL['secondary']}; font-size: 11px;")
+        header.addWidget(self.queue_status_label)
         layout.addLayout(header)
 
         # ── Row 1: database controls + export/details ──
@@ -355,9 +403,13 @@ class InventoryMainWindow(QMainWindow):
         row2.addWidget(self.undo_btn)
         self.dq_btn = button("Data quality…", self._show_data_quality)
         row2.addWidget(self.dq_btn)
+        self.copos_populate_btn = button(
+            "Populate from CoPOS…", self._open_copos_populate,
+            tooltip="Preview CoPOS item fields for UPCs and apply selected changes")
+        row2.addWidget(self.copos_populate_btn)
         self.tools_btn = button("Tools ▾")
         tools_menu = QMenu(self.tools_btn)
-        self.stub_actions: dict[str, QAction] = {}
+        self.tool_actions: dict[str, QAction] = {}
         tools_menu.addAction(self.undo_btn.text(), self._show_undo_history)
         tools_menu.addAction(self.dq_btn.text(), self._show_data_quality)
         tools_menu.addSeparator()
@@ -369,9 +421,10 @@ class InventoryMainWindow(QMainWindow):
         tools_menu.addSeparator()
         for key, title in STUB_TOOLS:
             act = tools_menu.addAction(
-                title, lambda k=key, t=title: self._stub(k, t))
-            act.setToolTip("not wired in PySide6 port yet — no network calls.")
-            self.stub_actions[key] = act
+                title, lambda k=key: self._tool_handler(k)())
+            act.setToolTip(self._tool_tooltip(key))
+            self.tool_actions[key] = act
+        self.stub_actions = self.tool_actions
         self.tools_btn.setMenu(tools_menu)
         row2.addWidget(self.tools_btn)
         row2.addWidget(label("Green = new · orange = unscanned", "muted"))
@@ -407,6 +460,10 @@ class InventoryMainWindow(QMainWindow):
         search_row.addStretch(1)
         self.add_cat_btn = button("＋ Add category", self._add_category_ui)
         search_row.addWidget(self.add_cat_btn)
+        self.manage_cat_btn = button(
+            "Manage categories…", self._manage_categories_ui,
+            tooltip="Rename or delete categories across local databases")
+        search_row.addWidget(self.manage_cat_btn)
         layout.addLayout(search_row)
 
         # ── Quick edit / selected-row actions ──
@@ -482,10 +539,12 @@ class InventoryMainWindow(QMainWindow):
         tools_bar.addAction("Sync Data…", self._open_sync_data_ui)
         tools_bar.addAction("Live Mode", self._toggle_live_mode)
         tools_bar.addSeparator()
+        self.menu_tool_actions: dict[str, QAction] = {}
         for key, title in STUB_TOOLS:
             act = tools_bar.addAction(
-                title, lambda k=key, t=title: self._stub(k, t))
-            act.setToolTip("not wired in PySide6 port yet — no network calls.")
+                title, lambda k=key: self._tool_handler(k)())
+            act.setToolTip(self._tool_tooltip(key))
+            self.menu_tool_actions[key] = act
 
         self._refresh_category_choices()
         self._style_live_button()
@@ -504,7 +563,16 @@ class InventoryMainWindow(QMainWindow):
         return self.activity_log.text()
 
     def update_stats(self) -> None:
-        s = self.db.stats()
+        if self._is_all_databases():
+            rows = self._all_rows or []
+            s = {
+                "products": len(rows),
+                "identified": sum(1 for r in rows
+                                  if r.get("lookup_status") == "found"),
+                "units": sum(int(r.get("quantity_on_hand") or 0) for r in rows),
+            }
+        else:
+            s = self.db.stats()
         self.stats_label.setText(
             f"{s['products']} products  ·  {s['identified']} identified  ·  "
             f"{s['units']} units on hand")
@@ -528,12 +596,18 @@ class InventoryMainWindow(QMainWindow):
             labels = [self.label]
         elif self.label not in labels and self._workflow_access_label(self.label) != "none":
             labels = [self.label, *labels]
+        items = ([ALL_DATABASES_LABEL] + labels) if labels else []
         self.db_combo.blockSignals(True)
         self.db_combo.clear()
-        self.db_combo.addItems(labels)
-        idx = self.db_combo.findText(self.label)
-        if idx >= 0:
-            self.db_combo.setCurrentIndex(idx)
+        self.db_combo.addItems(items)
+        if self._is_all_databases():
+            idx = self.db_combo.findText(ALL_DATABASES_LABEL)
+            if idx >= 0:
+                self.db_combo.setCurrentIndex(idx)
+        else:
+            idx = self.db_combo.findText(self.label)
+            if idx >= 0:
+                self.db_combo.setCurrentIndex(idx)
         self.db_combo.blockSignals(False)
 
     def refresh_db_choices(self) -> None:
@@ -541,15 +615,30 @@ class InventoryMainWindow(QMainWindow):
         self._refresh_db_choices()
 
     def _on_db_combo_changed(self, text: str) -> None:
-        if not text or idb.slugify(text) == idb.slugify(self.label):
+        if text == ALL_DATABASES_LABEL:
+            self._show_all_databases()
+            return
+        if not text:
             return
         if self._workflow_access_label(text) == "none":
             self._log(f"Workflow: no access to database '{text}'.")
             self._refresh_db_choices()
             return
+        if idb.slugify(text) == idb.slugify(self.label):
+            if self._is_all_databases():
+                self._switch_db(self.label)
+            else:
+                self._refresh_db_choices()
+            return
         self._switch_db(text)
 
     def _update_window_title(self) -> None:
+        if self._is_all_databases():
+            self.setWindowTitle(
+                f"Barcode Inventory — {ALL_DATABASES_LABEL} (view only)")
+            if hasattr(self, "audit_status_label"):
+                self.audit_status_label.setText("")
+            return
         title = f"Barcode Inventory — {self.label}"
         if self.live_mode:
             title += "  ·  LIVE MODE"
@@ -566,9 +655,32 @@ class InventoryMainWindow(QMainWindow):
         if hasattr(self, "audit_status_label"):
             self.audit_status_label.setText(status)
 
-    def _switch_db(self, label: str) -> None:
+    def _switch_db(self, label: str) -> bool:
         new_label = idb.display_label(idb.slugify(label))
+        leaving_all = self._is_all_databases()
+        if leaving_all:
+            self._all_databases_mode = False
+            self._all_rows = []
         if idb.slugify(new_label) == idb.slugify(self.label):
+            if leaving_all:
+                self._set_all_databases_controls(False)
+                if hasattr(self, "header_db_label"):
+                    self.header_db_label.setText(self.label)
+                self._refresh_db_choices()
+                self._update_window_title()
+                if hasattr(self, "search_entry"):
+                    self.search_entry.blockSignals(True)
+                    self.search_entry.clear()
+                    self.search_entry.blockSignals(False)
+                self.refresh_list()
+                self._update_queue_status()
+                self._log(f"Returned to database '{self.label}' "
+                          "(editing enabled).")
+                try:
+                    self.scan_entry.setFocus()
+                except Exception:
+                    pass
+                return False
             if hasattr(self, "db_combo"):
                 self._refresh_db_choices()
             return False
@@ -595,8 +707,11 @@ class InventoryMainWindow(QMainWindow):
         self._sort_col = None
         self._sort_desc = False
         self._update_heading_indicators()
+        if leaving_all:
+            self._set_all_databases_controls(False)
         self.refresh_list()
         self._update_window_title()
+        self._update_queue_status()
         self._log(f"Switched from '{old_label}' to '{self.label}': {self.db_path}")
         try:
             self._apply_workflow_permissions(switch=False, update_choices=False)
@@ -605,6 +720,8 @@ class InventoryMainWindow(QMainWindow):
         return True
 
     def create_database(self, label: str):
+        if self._guard_all_databases("manage databases"):
+            return False, "All databases is a read-only view — choose one database to manage databases."
         if not self._workflow_guard("manage databases", "canManageDatabases"):
             return False, "Your workflow account cannot manage databases."
         if self.live_mode:
@@ -620,6 +737,8 @@ class InventoryMainWindow(QMainWindow):
         return True, new_label
 
     def _new_database_ui(self) -> None:
+        if self._guard_all_databases("manage databases"):
+            return
         if not self._workflow_guard("manage databases", "canManageDatabases"):
             return
         if self.live_mode:
@@ -639,6 +758,8 @@ class InventoryMainWindow(QMainWindow):
             self.create_database(dlg.result)
 
     def _edit_databases_ui(self):
+        if self._guard_all_databases("manage databases"):
+            return None
         if not self._workflow_guard("manage databases", "canManageDatabases"):
             return None
         if self.live_mode:
@@ -661,6 +782,8 @@ class InventoryMainWindow(QMainWindow):
             db.close()
 
     def delete_database(self, label: str):
+        if self._guard_all_databases("manage databases"):
+            return False, "All databases is a read-only view — choose one database to manage databases."
         if not self._workflow_guard("manage databases", "canManageDatabases"):
             return False, "Your workflow account cannot manage databases."
         if self.live_mode:
@@ -670,11 +793,16 @@ class InventoryMainWindow(QMainWindow):
         if db_slug == self._current_slug():
             self._switch_db(idb.DEFAULT_DATABASE_LABEL)
         ok, message = self.registry.delete(label)
+        if ok:
+            self._cancel_pending_database(db_slug)
         self._refresh_db_choices()
+        self._update_queue_status()
         self._log(message)
         return ok, message
 
     def rename_database(self, old_label: str, new_label: str):
+        if self._guard_all_databases("manage databases"):
+            return False, "All databases is a read-only view — choose one database to manage databases."
         if not self._workflow_guard("manage databases", "canManageDatabases"):
             return False, "Your workflow account cannot manage databases."
         if self.live_mode:
@@ -691,6 +819,7 @@ class InventoryMainWindow(QMainWindow):
                 self.db = self._open_label_db(old_label)
             self._log(message)
             return False, message
+        self._rename_pending_database(old_slug, new_slug)
         if was_current:
             self.label = idb.display_label(new_slug)
             self.db = self._open_label_db(self.label)
@@ -705,10 +834,13 @@ class InventoryMainWindow(QMainWindow):
             self._update_window_title()
         else:
             self._refresh_db_choices()
+        self._update_queue_status()
         self._log(message)
         return True, message
 
     def copy_database(self, label: str):
+        if self._guard_all_databases("manage databases"):
+            return False, "All databases is a read-only view — choose one database to manage databases."
         if not self._workflow_guard("manage databases", "canManageDatabases"):
             return False, "Your workflow account cannot manage databases."
         if self.live_mode:
@@ -720,6 +852,8 @@ class InventoryMainWindow(QMainWindow):
         return ok, message
 
     def clear_database(self, label: str):
+        if self._guard_all_databases("manage databases"):
+            return False, 0
         if not self._workflow_guard("manage databases", "canManageDatabases"):
             return False, 0
         if self.live_mode:
@@ -729,6 +863,7 @@ class InventoryMainWindow(QMainWindow):
         db_slug = idb.slugify(label)
         if db_slug == self._current_slug():
             removed = self.db.clear_all()
+            self._cancel_pending_database(db_slug)
             self.refresh_list()
         else:
             db = self.registry.open(label)
@@ -736,7 +871,9 @@ class InventoryMainWindow(QMainWindow):
                 removed = db.clear_all()
             finally:
                 db.close()
+            self._cancel_pending_database(db_slug)
         self._refresh_db_choices()
+        self._update_queue_status()
         self._log(f"Cleared entries in '{idb.display_label(idb.slugify(label))}' "
                   f"({removed} products removed).")
         return True, removed
@@ -810,7 +947,8 @@ class InventoryMainWindow(QMainWindow):
         ident = getattr(self, "workflow_identity", None)
         labels = list(self.registry.list_labels())
         allowed = self._workflow_allowed_labels(labels)
-        if switch and ident and allowed and self.label not in allowed:
+        if (switch and ident and allowed and self.label not in allowed
+                and not self._is_all_databases()):
             self._workflow_switching = True
             try:
                 self._switch_db(allowed[0])
@@ -822,40 +960,56 @@ class InventoryMainWindow(QMainWindow):
         read_only = access in ("read", "none")
         write_ok = not read_only
         live = bool(getattr(self, "live_mode", False))
+        all_view = self._is_all_databases()
         if hasattr(self, "scan_entry"):
-            self.scan_entry.setEnabled(write_ok)
+            self.scan_entry.setEnabled(write_ok and not all_view)
             if hasattr(self, "add_btn"):
-                self.add_btn.setEnabled(write_ok)
+                self.add_btn.setEnabled(write_ok and not all_view)
+        if hasattr(self, "manual_add_btn"):
+            self.manual_add_btn.setEnabled(write_ok and not all_view)
         if hasattr(self, "new_db_btn"):
             self.new_db_btn.setEnabled(
-                self._workflow_perm("canManageDatabases", True) and not live)
+                self._workflow_perm("canManageDatabases", True)
+                and not live and not all_view)
         if hasattr(self, "edit_db_btn"):
             self.edit_db_btn.setEnabled(
-                self._workflow_perm("canManageDatabases", True) and not live)
+                self._workflow_perm("canManageDatabases", True)
+                and not live and not all_view)
         if hasattr(self, "add_cat_btn"):
             self.add_cat_btn.setEnabled(
-                self._workflow_perm("canAddCategory", True) and not live)
+                self._workflow_perm("canAddCategory", True)
+                and not live and not all_view)
         if hasattr(self, "manage_cat_btn"):
             self.manage_cat_btn.setEnabled(
-                self._workflow_perm("canAddCategory", True) and not live)
+                self._workflow_perm("canAddCategory", True)
+                and not live and not all_view)
         if hasattr(self, "sync_btn"):
             self.sync_btn.setEnabled(
-                self._workflow_perm("canSyncWrite", True) and not live)
+                self._workflow_perm("canSyncWrite", True)
+                and not live and not all_view)
         if hasattr(self, "live_btn"):
             self.live_btn.setEnabled(
-                write_ok and self._workflow_perm("canWriteInventory", True))
+                write_ok and self._workflow_perm("canWriteInventory", True)
+                and not all_view)
         if hasattr(self, "audit_btn"):
-            self.audit_btn.setEnabled(self._workflow_perm("canAuditCatalog", True))
+            self.audit_btn.setEnabled(
+                self._workflow_perm("canAuditCatalog", True) and not all_view)
         if hasattr(self, "inventory_audit_btn"):
             self.inventory_audit_btn.setEnabled(
-                write_ok and self._workflow_perm("canAuditInventory", True))
+                write_ok and self._workflow_perm("canAuditInventory", True)
+                and not all_view)
         if hasattr(self, "anomalies_btn"):
-            self.anomalies_btn.setEnabled(True)
+            self.anomalies_btn.setEnabled(not all_view)
         if hasattr(self, "undo_btn"):
             self.undo_btn.setEnabled(
-                write_ok and self._workflow_perm("canWriteInventory", True))
+                write_ok and self._workflow_perm("canWriteInventory", True)
+                and not all_view)
         if hasattr(self, "dq_btn"):
-            self.dq_btn.setEnabled(True)
+            self.dq_btn.setEnabled(not all_view)
+        if hasattr(self, "copos_populate_btn"):
+            self.copos_populate_btn.setEnabled(
+                write_ok and self._workflow_perm("canWriteInventory", True)
+                and not live and not all_view)
         self._update_action_buttons()
         if ident:
             user = ident.get("user") or {}
@@ -884,23 +1038,26 @@ class InventoryMainWindow(QMainWindow):
         self.workflow_window = workflow_ui.open_workflow_window(
             self, client=self.workflow_client,
             on_identity=self._on_workflow_identity, app_name="Barcode Inventory",
-            on_open_price_batches=self.stub_price_batches,
-            on_open_category_changes=self.stub_category_changes)
+            on_open_price_batches=self._open_price_batches_ui,
+            on_open_category_changes=self._open_category_changes_ui)
         return self.workflow_window
 
     def _on_workflow_identity(self, identity) -> None:
         self.workflow_identity = identity
         self._apply_workflow_permissions(switch=True)
-        self.refresh_list()
+        if self._is_all_databases():
+            self._all_rows = self._collect_all_database_rows()
+            self.refresh_list()
+        else:
+            self.refresh_list()
         self._update_queue_status()
 
     # ------------------------------------------------------------------
     # Sync Data dialog + background hooks
     # ------------------------------------------------------------------
-    def _update_queue_status(self) -> None:
-        return None
-
     def _open_sync_data_ui(self):
+        if self._guard_all_databases("sync data"):
+            return None
         if not self._workflow_guard("sync data", "canSyncWrite"):
             return None
         if self.live_mode:
@@ -972,6 +1129,431 @@ class InventoryMainWindow(QMainWindow):
         except Exception:
             pass
         return self.label
+
+    # ------------------------------------------------------------------
+    # All databases (read-only combined view)
+    # ------------------------------------------------------------------
+    def _is_all_databases(self) -> bool:
+        return bool(getattr(self, "_all_databases_mode", False))
+
+    def _guard_all_databases(self, action: str = "edit products") -> bool:
+        if not self._is_all_databases():
+            return False
+        self._log(f"All databases is a read-only view — choose one database "
+                  f"to {action}.")
+        return True
+
+    @staticmethod
+    def _all_row_matches(row: dict, query: str) -> bool:
+        q = str(query or "").strip().lower()
+        if not q:
+            return True
+        return any(q in str(row.get(field) or "").lower() for field in (
+            "upc", "title", "brand", "category", "gpc_category",
+            "_db_label", "_db_slug",
+        ))
+
+    def _collect_all_database_rows(self) -> list[dict]:
+        """Load every workflow-allowed database's products into one list."""
+        rows: list[dict] = []
+        labels = self._workflow_allowed_labels(self.registry.list_labels())
+        if (self.label not in labels
+                and self._workflow_access_label(self.label) != "none"):
+            labels = [self.label, *labels]
+        cur_slug = self._current_slug()
+        for label in labels:
+            close_after = False
+            try:
+                if (idb.slugify(label) == cur_slug and not self.live_mode
+                        and getattr(self, "db", None) is not None):
+                    db = self.db
+                else:
+                    if not self.registry.exists(label):
+                        continue
+                    db = self.registry.open(label)
+                    close_after = True
+                try:
+                    products = db.all_products()
+                finally:
+                    if close_after:
+                        db.close()
+            except Exception:
+                continue
+            slug = idb.slugify(label)
+            for raw in products:
+                row = dict(raw)
+                row["_db_label"] = label
+                row["_db_slug"] = slug
+                row["_row_key"] = f"{slug}::{row.get('upc', '')}"
+                rows.append(row)
+        return rows
+
+    def _refresh_all_databases_list(self, prefer_code: str | None = None) -> list[dict]:
+        query = self.search_entry.text() if hasattr(self, "search_entry") else ""
+        rows = [r for r in self._all_rows if self._all_row_matches(r, query)]
+        if self._sort_col:
+            rows = sort_rows(rows, self._sort_col, self._sort_desc)
+        decorated = []
+        for idx, r in enumerate(rows):
+            decorated.append(decorate_row(
+                r, idx, audit_mode=False, scanned=frozenset(),
+                new_set=frozenset(), db_label=r.get("_db_label") or ""))
+        self._rows = decorated
+        self.model.row_key = "_row_key"
+        self.model.set_rows(decorated)
+        if prefer_code:
+            self._select_codes([prefer_code], prefer=prefer_code)
+        self.update_stats()
+        self._update_action_buttons()
+        return decorated
+
+    def show_all_databases(self) -> None:
+        if self.live_mode:
+            self._log("Exit Live Mode to view all databases — Live Mode edits "
+                      "one database at a time.")
+            self._refresh_db_choices()
+            return
+        self._all_databases_mode = True
+        self._all_rows = self._collect_all_database_rows()
+        if hasattr(self, "db_combo"):
+            self.db_combo.blockSignals(True)
+            idx = self.db_combo.findText(ALL_DATABASES_LABEL)
+            if idx < 0:
+                self.db_combo.insertItem(0, ALL_DATABASES_LABEL)
+                idx = 0
+            self.db_combo.setCurrentIndex(idx)
+            self.db_combo.blockSignals(False)
+        if hasattr(self, "header_db_label"):
+            self.header_db_label.setText(ALL_DATABASES_LABEL)
+        self._update_window_title()
+        self._set_all_databases_controls(True)
+        if hasattr(self, "search_entry"):
+            self.search_entry.blockSignals(True)
+            self.search_entry.clear()
+            self.search_entry.blockSignals(False)
+        self.refresh_list()
+        self._update_queue_status()
+        self._log("Showing all databases (view only) — select a specific "
+                  "database to scan or edit.")
+
+    def _show_all_databases(self) -> None:
+        self.show_all_databases()
+
+    def _set_all_databases_controls(self, active: bool) -> None:
+        if active:
+            for name in ("new_db_btn", "edit_db_btn", "sync_btn", "live_btn",
+                         "audit_btn", "inventory_audit_btn", "anomalies_btn",
+                         "undo_btn", "dq_btn", "copos_populate_btn",
+                         "add_cat_btn", "manage_cat_btn", "manual_add_btn",
+                         "details_btn"):
+                widget = getattr(self, name, None)
+                if widget is not None:
+                    widget.setEnabled(False)
+            for btn in getattr(self, "action_buttons", []):
+                btn.setEnabled(False)
+            for name in ("scan_entry", "add_btn", "table_cat_combo",
+                         "discontinued_check"):
+                widget = getattr(self, name, None)
+                if widget is not None:
+                    widget.setEnabled(False)
+        else:
+            self._apply_workflow_permissions(switch=False, update_choices=False)
+            self._on_selection_changed()
+
+    # ------------------------------------------------------------------
+    # Per-database FIFO lookup queue (persisted pending markers)
+    # ------------------------------------------------------------------
+    def _enqueue_lookup_job(self, db_slug: str, code: str) -> bool:
+        jobs = self._pending_jobs.get(db_slug)
+        if jobs is None:
+            jobs = {}
+            self._pending_jobs[db_slug] = jobs
+        if code in jobs:
+            return False
+        job = {
+            "db": db_slug, "code": code, "cancelled": False,
+            "base_dir": str(self.registry.base_dir),
+            "label": (self.label if db_slug == self._current_slug()
+                      else idb.display_label(db_slug)),
+        }
+        jobs[code] = job
+        self._lookup_queue.put(job)
+        return True
+
+    def _remove_pending_job(self, db_slug: str, code: str, job=None) -> None:
+        jobs = self._pending_jobs.get(db_slug)
+        if not jobs:
+            return
+        current = jobs.get(code)
+        if current is None:
+            return
+        if job is not None and current is not job:
+            return
+        jobs.pop(code, None)
+        if not jobs:
+            self._pending_jobs.pop(db_slug, None)
+
+    def _cancel_pending_code(self, db_slug: str, code: str) -> None:
+        jobs = self._pending_jobs.get(db_slug)
+        if not jobs:
+            return
+        job = jobs.pop(code, None)
+        if isinstance(job, dict):
+            job["cancelled"] = True
+        if not jobs:
+            self._pending_jobs.pop(db_slug, None)
+
+    def _cancel_pending_database(self, db_slug: str) -> None:
+        jobs = self._pending_jobs.pop(db_slug, None) or {}
+        for job in jobs.values():
+            if isinstance(job, dict):
+                job["cancelled"] = True
+
+    def _rename_pending_database(self, old_slug: str, new_slug: str) -> None:
+        if old_slug == new_slug:
+            return
+        old_jobs = self._pending_jobs.pop(old_slug, None)
+        if not old_jobs:
+            return
+        new_jobs = self._pending_jobs.setdefault(new_slug, {})
+        for code, job in old_jobs.items():
+            if isinstance(job, dict):
+                job["db"] = new_slug
+            if code not in new_jobs:
+                new_jobs[code] = job
+
+    def _database_label_for_slug(self, db_slug: str) -> str:
+        if db_slug == self._current_slug():
+            return self.label
+        label = idb.display_label(db_slug)
+        if self.registry.exists(label):
+            return label
+        return ""
+
+    def _resume_pending_lookups(self) -> None:
+        """Reload unfinished per-database lookup queues from the DB files."""
+        resumed = 0
+        labels = list(self.registry.list_labels())
+        cur_slug = self._current_slug()
+        if cur_slug not in {idb.slugify(lbl) for lbl in labels}:
+            labels.append(self.label)
+        for label in labels:
+            db_slug = idb.slugify(label)
+            close_after = False
+            if idb.slugify(label) == cur_slug:
+                db = self.db
+            else:
+                if not self.registry.exists(label):
+                    continue
+                db = self.registry.open(label)
+                close_after = True
+            try:
+                for code in db.pending_lookups():
+                    if db.get(code) is None:
+                        db.dequeue_lookup(code)
+                        continue
+                    if self._enqueue_lookup_job(db_slug, code):
+                        resumed += 1
+            finally:
+                if close_after:
+                    db.close()
+        if resumed:
+            self._log(f"Resumed {resumed} pending product lookup"
+                      f"{'s' if resumed != 1 else ''} from saved queues.")
+        self._update_queue_status()
+
+    def _run_lookup_chain(self, code: str):
+        info, hits, had_error, err = self._call_lookup_provider(code)
+        return info, hits, had_error, err
+
+    def _queue_worker(self) -> None:
+        """Single worker thread: look up queued scans in FIFO order."""
+        while True:
+            job = self._lookup_queue.get()
+            if job is None:
+                return
+            if isinstance(job, dict) and job.get("cancelled"):
+                continue
+            code = job["code"] if isinstance(job, dict) else str(job)
+            info, hits, had_error, err = self._run_lookup_chain(code)
+            attempts = 1
+            while (info.get("lookup_status") != "found" and had_error
+                   and attempts < 3):
+                if isinstance(job, dict) and job.get("cancelled"):
+                    break
+                attempts += 1
+                try:
+                    self._lookup_sleep(self.lookup_retry_delay * attempts)
+                except Exception:
+                    pass
+                info, hits, had_error, err = self._run_lookup_chain(code)
+            if isinstance(job, dict) and job.get("cancelled"):
+                continue
+            note = ""
+            if info.get("lookup_status") != "found":
+                if had_error:
+                    note = err or "network trouble during lookup"
+                elif self.lookup_provider is offline_lookup_provider:
+                    note = "offline lookup stub"
+            self._lookup_results.put((job, info, hits, note))
+
+    def _apply_lookup_result(self, job: dict, info: dict, hits: list[str]):
+        """Write one result to job['db'] even if switched away/non-current."""
+        db_slug = job.get("db") or ""
+        code = job.get("code") or ""
+        base_dir = Path(str(job.get("base_dir") or self.registry.base_dir))
+        same_registry = base_dir.resolve() == Path(self.registry.base_dir).resolve()
+        is_current = (same_registry and (not self.live_mode)
+                      and db_slug == self._current_slug())
+        if is_current:
+            db = self.db
+            label = self.label
+            close_after = False
+        else:
+            label = job.get("label") or idb.display_label(db_slug)
+            reg = (self.registry if same_registry
+                   else idb.DatabaseRegistry(base_dir=base_dir))
+            if not reg.exists(label):
+                match = next((lbl for lbl in reg.list_labels()
+                              if idb.slugify(lbl) == db_slug), None)
+                if not match:
+                    return None, ""
+                label = match
+            db = reg.open(label)
+            close_after = True
+        try:
+            row = db.get(code)
+            if row is None:
+                db.dequeue_lookup(code)
+                return None, label
+            if info.get("lookup_status") == "found":
+                rec = db.record_scan(code, info, hits, 0, history=False)
+            else:
+                rec = row
+            db.dequeue_lookup(code)
+            try:
+                db.mark_lookup_attempted(code)
+            except Exception:
+                pass
+            agent = getattr(self, "cloud_agent", None)
+            if (not self.live_mode and same_registry and agent is not None):
+                fn = getattr(agent, "enqueue_lookup", None)
+                if callable(fn):
+                    try:
+                        fn(db_slug, code,
+                           info if info.get("lookup_status") == "found" else {},
+                           hits or [],
+                           status=("found" if info.get("lookup_status") == "found"
+                                   else "not_found"))
+                    except Exception:
+                        pass
+            return rec, label
+        finally:
+            if close_after:
+                db.close()
+
+    def _poll_results(self) -> None:
+        if getattr(self, "_db_closed", False):
+            return
+        try:
+            while True:
+                job, info, hits, note = self._lookup_results.get_nowait()
+                if isinstance(job, dict) and job.get("cancelled"):
+                    continue
+                code = job.get("code") if isinstance(job, dict) else str(job)
+                db_slug = job.get("db", "") if isinstance(job, dict) else ""
+                self._remove_pending_job(db_slug, code, job=job)
+                rec, label = self._apply_lookup_result(job, info, hits)
+                if rec is None:
+                    if label:
+                        self._log(f"[{label}] {code}: lookup finished but the "
+                                  "product is no longer in the database — skipped")
+                    self._update_queue_status()
+                    continue
+                is_current = db_slug == self._current_slug()
+                prefix = "" if is_current else f"[{label}] "
+                if info.get("lookup_status") == "found":
+                    bits = [rec.get("title") or "(no title)"]
+                    if rec.get("brand"):
+                        bits.append(f"brand: {rec['brand']}")
+                    if rec.get("size"):
+                        bits.append(f"size: {rec['size']}")
+                    if rec.get("category"):
+                        bits.append(f"category: {rec['category']}")
+                    if hits:
+                        bits.append(f"via {hits[0]}")
+                    self._log(f"{prefix}{code}  " + " · ".join(bits)
+                              + f"  [qty {rec.get('quantity_on_hand', 0)}]")
+                else:
+                    extra = f" ({note})" if note else ""
+                    self._log(
+                        f"{prefix}{code}: no online match{extra} — saved as "
+                        f"unknown [qty {rec.get('quantity_on_hand', 0)}] "
+                        f"(re-scan later to retry) · "
+                        f"GS1: {idb.gs1_verified_url(code)}")
+                if is_current:
+                    self.refresh_list(prefer_code=code)
+                self._update_queue_status()
+        except queue.Empty:
+            pass
+
+    def _poll_lookup_results(self) -> None:
+        self._poll_results()
+
+    def _process_lookup_queue_until_idle(self, timeout: float = 5.0) -> bool:
+        """Test/deterministic helper: apply lookup results until queue idle."""
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            self._poll_results()
+            if not self._pending_jobs and self._lookup_results.empty():
+                return True
+            if time.monotonic() >= deadline:
+                self._poll_results()
+                return (not self._pending_jobs
+                        and self._lookup_results.empty())
+            try:
+                QApplication.processEvents()
+            except Exception:
+                pass
+            time.sleep(0.005)
+
+    def _update_queue_status(self) -> None:
+        """Show the lookup queue state per database in the header."""
+        if not hasattr(self, "queue_status_label"):
+            return
+        if self._is_all_databases():
+            self.queue_status_label.setText("All databases — view only")
+            return
+        if self.live_mode:
+            if self._live_pending:
+                self.queue_status_label.setText(
+                    f"Live Mode: {self._live_pending} live scan(s) queued — "
+                    "saving to cloud…")
+            else:
+                self.queue_status_label.setText(
+                    "Live Mode: cloud database · refresh every 30s")
+            return
+        entries = []
+        current = self._current_slug()
+        for db_slug, jobs in list(self._pending_jobs.items()):
+            if not jobs:
+                continue
+            label = (self.label if db_slug == current
+                     else idb.display_label(db_slug))
+            entries.append((db_slug, label, len(jobs)))
+        if not entries:
+            self.queue_status_label.setText("")
+            return
+        entries.sort(key=lambda item: (item[0] != current, item[1].lower()))
+        total = sum(item[2] for item in entries)
+        if len(entries) == 1:
+            self.queue_status_label.setText(
+                f"Lookup queue: {entries[0][1]} — {total} pending")
+        else:
+            detail = " · ".join(f"{label} {count}"
+                                for _slug, label, count in entries)
+            self.queue_status_label.setText(
+                f"Lookup queue: {total} pending ({detail})")
 
     # ------------------------------------------------------------------
     # Live Mode (desktop as a client of the shared cloud database)
@@ -1402,9 +1984,12 @@ class InventoryMainWindow(QMainWindow):
             self._log(msg)
             if is_current:
                 self.refresh_list(prefer_code=item["code"])
+        self._update_queue_status()
         return data
 
     def _toggle_live_mode(self) -> bool:
+        if self._guard_all_databases("use Live Mode"):
+            return False
         if not self._workflow_guard("use Live Mode", "canWriteInventory"):
             return False
         if not self.live_mode:
@@ -1458,6 +2043,7 @@ class InventoryMainWindow(QMainWindow):
             self._apply_workflow_permissions(switch=False, update_choices=False)
             self._style_live_button()
             self._schedule_live_refresh(30000)
+            self._update_queue_status()
             self._log("Live Mode ON — this desktop is now a client of the shared cloud "
                       "database; scans and edits go straight to cloud and refresh every "
                       "30s. Local databases stay untouched; turn Live Mode off to return "
@@ -1498,6 +2084,7 @@ class InventoryMainWindow(QMainWindow):
         self.refresh_list()
         self._apply_workflow_permissions(switch=False, update_choices=False)
         self._style_live_button()
+        self._update_queue_status()
         agent = getattr(self, "cloud_agent", None)
         if agent is not None:
             try:
@@ -1524,7 +2111,31 @@ class InventoryMainWindow(QMainWindow):
         self.table_cat_combo.blockSignals(False)
         return cats
 
+    def local_category_usage_counts(self):
+        return _manage_usage_counts(self)
+
+    def rename_category(self, old: str, new: str):
+        return _manage_rename_category(self, old, new)
+
+    def delete_category(self, name: str):
+        return _manage_delete_category(self, name)
+
+    def queue_category_rename(self, old: str, new: str) -> None:
+        agent = getattr(self, "cloud_agent", None)
+        fn = getattr(agent, "enqueue_category_rename", None) if agent else None
+        if callable(fn):
+            fn(old, new)
+
+    def queue_category_delete(self, name: str) -> None:
+        agent = getattr(self, "cloud_agent", None)
+        fn = getattr(agent, "enqueue_category_delete", None) if agent else None
+        if callable(fn):
+            fn(name)
+
     def add_category(self, name: str):
+        if self._guard_all_databases("edit categories"):
+            return False, ("All databases is a read-only view — choose one "
+                           "database to edit categories.")
         if not self._workflow_guard("edit categories", "canAddCategory"):
             return False, "Your workflow account cannot add categories."
         if self.live_mode:
@@ -1537,6 +2148,8 @@ class InventoryMainWindow(QMainWindow):
         return ok, message
 
     def _add_category_ui(self) -> None:
+        if self._guard_all_databases("edit categories"):
+            return
         if not self._workflow_guard("edit categories", "canAddCategory"):
             return
         if self.live_mode:
@@ -1553,11 +2166,18 @@ class InventoryMainWindow(QMainWindow):
             if not ok:
                 self._log(message)
 
+    def _manage_categories_ui(self):
+        return open_manage_categories_dialog(self, self)
+
     # ------------------------------------------------------------------
     # Table refresh / sort / selection
     # ------------------------------------------------------------------
     def refresh_list(self, prefer_code: str | None = None,
                      keep_codes: list[str] | None = None) -> list[dict]:
+        if self._is_all_databases():
+            if not self._all_rows:
+                self._all_rows = self._collect_all_database_rows()
+            return self._refresh_all_databases_list(prefer_code)
         query = self.search_entry.text() if hasattr(self, "search_entry") else ""
         rows = self.db.search(query, limit=1000)
         if self._sort_col:
@@ -1570,6 +2190,7 @@ class InventoryMainWindow(QMainWindow):
                 r, idx, audit_mode=self.audit_mode, scanned=scanned,
                 new_set=new_set, db_label=self.label))
         self._rows = decorated
+        self.model.row_key = "upc"
         self.model.set_rows(decorated)
         if prefer_code and not keep_codes:
             keep_codes = [prefer_code]
@@ -1578,6 +2199,11 @@ class InventoryMainWindow(QMainWindow):
         self.update_stats()
         self._update_action_buttons()
         return decorated
+
+    def _row_key_value(self, row: dict):
+        if self._is_all_databases():
+            return row.get("_row_key")
+        return row.get("upc")
 
     def _select_codes(self, codes: list[str], prefer: str | None = None) -> None:
         wanted = set(codes)
@@ -1590,10 +2216,11 @@ class InventoryMainWindow(QMainWindow):
                  | QItemSelectionModel.SelectionFlag.Rows)
         target_row = None
         for r_idx, row in enumerate(self.model.rows):
-            if row.get("upc") in wanted:
+            key = self._row_key_value(row)
+            if key in wanted:
                 idx = self.model.index(r_idx, 0)
                 sel.select(idx, flags)
-                if (prefer and row.get("upc") == prefer) or target_row is None:
+                if (prefer and key == prefer) or target_row is None:
                     target_row = r_idx
         if target_row is not None:
             first_idx = self.model.index(target_row, 0)
@@ -1602,7 +2229,8 @@ class InventoryMainWindow(QMainWindow):
 
     def select_row(self, code: str) -> bool:
         for r_idx, row in enumerate(self.model.rows):
-            if row.get("upc") == code:
+            if self._row_key_value(row) == code or (
+                    not self._is_all_databases() and row.get("upc") == code):
                 self.table.selectRow(r_idx)
                 self.table.scrollTo(self.model.index(r_idx, 0))
                 self._on_selection_changed()
@@ -1617,8 +2245,9 @@ class InventoryMainWindow(QMainWindow):
         codes: list[str] = []
         for r_idx in rows:
             row = self.model.row_at(r_idx)
-            if row and row.get("upc") and row["upc"] not in codes:
-                codes.append(row["upc"])
+            key = self._row_key_value(row) if row else None
+            if key and key not in codes:
+                codes.append(key)
         return codes
 
     def selected_code(self) -> str | None:
@@ -1631,7 +2260,7 @@ class InventoryMainWindow(QMainWindow):
 
     def _update_action_buttons(self) -> None:
         codes = self.selected_codes() if hasattr(self, "table") else []
-        write_ok = self._workflow_write_allowed()
+        write_ok = self._workflow_write_allowed() and not self._is_all_databases()
         if hasattr(self, "details_btn"):
             self.details_btn.setEnabled(bool(codes) and write_ok)
         action_perms = (
@@ -1649,6 +2278,16 @@ class InventoryMainWindow(QMainWindow):
                 self.discontinued_check.setEnabled(bool(codes) and write_ok)
 
     def _sync_selected_controls(self) -> None:
+        if self._is_all_databases():
+            self.table_cat_combo.blockSignals(True)
+            self.table_cat_combo.setCurrentIndex(0)
+            self.table_cat_combo.setEnabled(False)
+            self.table_cat_combo.blockSignals(False)
+            self.discontinued_check.blockSignals(True)
+            self.discontinued_check.setChecked(False)
+            self.discontinued_check.setEnabled(False)
+            self.discontinued_check.blockSignals(False)
+            return
         codes = self.selected_codes()
         if not codes:
             self.table_cat_combo.blockSignals(True)
@@ -1761,43 +2400,10 @@ class InventoryMainWindow(QMainWindow):
             info["lookup_status"] = "not_found"
         return info, hits, had_error, ""
 
-    def _run_lookup_for_scan(self, code: str) -> dict:
-        try:
-            self.db.queue_lookup(code)
-        except Exception:
-            pass
-        info, hits, had_error, err = self._call_lookup_provider(code)
-        try:
-            self.db.dequeue_lookup(code)
-            self.db.mark_lookup_attempted(code)
-        except Exception:
-            pass
-        if info.get("lookup_status") == "found":
-            rec = self.db.record_scan(code, info, hits or [], 0, history=False)
-            bits = [rec["title"] or "(no title)"]
-            if rec.get("brand"):
-                bits.append(f"brand: {rec['brand']}")
-            if rec.get("size"):
-                bits.append(f"size: {rec['size']}")
-            if rec.get("category"):
-                bits.append(f"category: {rec['category']}")
-            if hits:
-                bits.append(f"via {hits[0]}")
-            self._log(f"{code}  " + " · ".join(bits)
-                      + f"  [qty {rec['quantity_on_hand']}]")
-            return rec
-        row = self.db.get(code) or {}
-        extra = ""
-        if had_error:
-            extra = f" ({err or 'lookup failed'})"
-        elif self.lookup_provider is offline_lookup_provider:
-            extra = " (offline lookup stub)"
-        self._log(f"{code}: no online match{extra} — saved as unknown "
-                  f"[qty {row.get('quantity_on_hand', 0)}] (re-scan later to retry)")
-        return row
-
     def process_scan(self, code: str) -> None:
         """Record one scanned/entered code (GUI thread)."""
+        if self._guard_all_databases("scan products"):
+            return
         if not self._workflow_write_ok("scan products"):
             return
         code = idb.normalize_code(code)
@@ -1835,21 +2441,65 @@ class InventoryMainWindow(QMainWindow):
                       f"[+1 → qty {rec['quantity_on_hand']}] already in database")
             self.refresh_list(prefer_code=code)
             return
+        # Unknown/new: write the UPC + quantity into THIS database immediately
+        # (so nothing can disappear from the system), then queue the lookup.
         rec = self.db.record_scan(code, {"lookup_status": "not_found"}, [], 1)
         if audit_new:
             self._mark_audit_scan(code, True)
-            self._log(f"{code}: audit catalog — new UPC added to {self.label} "
-                      f"(qty {rec['quantity_on_hand']}) — looking up")
+        db_slug = self._current_slug()
+        try:
+            self.db.queue_lookup(code)
+        except Exception:
+            pass
+        already = code in self._pending_jobs.get(db_slug, {})
+        if already:
+            if audit_new:
+                self._log(f"{code}: audit catalog — new UPC added to {self.label} "
+                          f"(qty {rec['quantity_on_hand']}) — lookup already queued")
+            else:
+                self._log(f"{code}: scan recorded ({self.label}, qty "
+                          f"{rec['quantity_on_hand']}) — lookup already queued")
         else:
-            self._log(f"{code}: scan recorded as unknown in {self.label} "
-                      f"(qty {rec['quantity_on_hand']}) — looking up")
-        self._run_lookup_for_scan(code)
+            self._enqueue_lookup_job(db_slug, code)
+            if audit_new:
+                self._log(f"{code}: audit catalog — new UPC added to {self.label} "
+                          f"(qty {rec['quantity_on_hand']}) — queued for lookup")
+            else:
+                self._log(f"{code}: scan recorded as unknown in {self.label} "
+                          f"(qty {rec['quantity_on_hand']}) — queued for lookup")
         self.refresh_list(prefer_code=code)
+        self._update_queue_status()
+
+    def _queue_refresh(self, code: str, log: bool = True) -> bool:
+        """Queue a re-lookup for an existing row (quantity unchanged)."""
+        if self.live_mode:
+            added = self._queue_live_relookup(code)
+            if not added and log:
+                self._log(f"{code}: lookup already queued or running")
+            if added:
+                self._update_queue_status()
+            return added
+        db_slug = self._current_slug()
+        if code in self._pending_jobs.get(db_slug, {}):
+            if log:
+                self._log(f"{code}: lookup already queued or running")
+            return False
+        try:
+            self.db.queue_lookup(code)
+        except Exception:
+            pass
+        self._enqueue_lookup_job(db_slug, code)
+        if log:
+            self._log(f"{code}: queued for refreshing product information...")
+        self._update_queue_status()
+        return True
 
     # ------------------------------------------------------------------
     # Selected-row actions
     # ------------------------------------------------------------------
     def _adjust_qty(self, delta: int) -> int:
+        if self._guard_all_databases("amend quantities"):
+            return 0
         if not self._workflow_guard("amend quantities", "canWriteInventory"):
             return 0
         codes = self.selected_codes()
@@ -1903,9 +2553,13 @@ class InventoryMainWindow(QMainWindow):
         return res == QMessageBox.StandardButton.Yes
 
     def delete_codes(self, codes: list[str]) -> int:
+        if self._guard_all_databases("delete products"):
+            return 0
+        slug = self._current_slug()
         deleted = 0
         failures: list[tuple[str, str]] = []
         for code in codes:
+            self._cancel_pending_code(slug, code)
             try:
                 ok = self.db.delete(code)
             except Exception as exc:
@@ -1923,9 +2577,12 @@ class InventoryMainWindow(QMainWindow):
             detail = ", ".join(f"{code} ({reason})" for code, reason in failures[:6])
             self._log(f"Delete failed for {len(failures)} product(s): {detail}")
         self.refresh_list()
+        self._update_queue_status()
         return deleted
 
     def _delete_selected(self) -> int:
+        if self._guard_all_databases("delete products"):
+            return 0
         if not self._workflow_guard("delete products", "canDeleteInventory"):
             return 0
         codes = self.selected_codes()
@@ -1946,6 +2603,9 @@ class InventoryMainWindow(QMainWindow):
         return self.delete_codes(codes)
 
     def _delete_product_from_dialog(self, upc: str):
+        if self._guard_all_databases("delete products"):
+            return False, ("All databases is a read-only view — choose one "
+                           "database to delete products.")
         if not self._workflow_guard("delete products", "canDeleteInventory"):
             return False, "Your workflow role cannot delete products in this aisle."
         deleted = self.delete_codes([upc])
@@ -1954,6 +2614,8 @@ class InventoryMainWindow(QMainWindow):
         return False, "This product is no longer in the database."
 
     def _refresh_selected(self) -> int:
+        if self._guard_all_databases("re-lookup products"):
+            return 0
         if not self._workflow_guard("re-lookup products", "canRelookup"):
             return 0
         codes = self.selected_codes()
@@ -1964,17 +2626,29 @@ class InventoryMainWindow(QMainWindow):
             for code in codes:
                 self._live_relookup(code)
             return len(codes)
-        refreshed = 0
+        queued = 0
+        skipped = 0
         for code in codes:
-            row = self.refresh_code(code, log=False, refresh=False)
-            if row:
-                refreshed += 1
-        noun = "product" if refreshed == 1 else "products"
-        self._log(f"Re-looked up {refreshed} selected {noun}.")
-        self.refresh_list(prefer_code=codes[0], keep_codes=codes)
-        return refreshed
+            if self._queue_refresh(code, log=False):
+                queued += 1
+            else:
+                skipped += 1
+        if queued:
+            noun = "product" if queued == 1 else "products"
+            suffix = (f" ({skipped} already queued or running)"
+                      if skipped else "")
+            self._log(f"Queued {queued} {noun} for re-lookup{suffix}.")
+        else:
+            self._log(f"All {len(codes)} selected product(s) are already "
+                      "queued or running.")
+        self._update_queue_status()
+        if not queued and skipped == 0:
+            return 0
+        return queued
 
     def refresh_code(self, code: str, log: bool = True, refresh: bool = True):
+        if self._guard_all_databases("re-lookup products"):
+            return None
         if self.live_mode:
             self._live_relookup(code)
             return self.db.get(code)
@@ -1983,32 +2657,14 @@ class InventoryMainWindow(QMainWindow):
             if log:
                 self._log(f"{code}: product is no longer in the database.")
             return None
-        try:
-            self.db.queue_lookup(code)
-        except Exception:
-            pass
-        info, hits, had_error, err = self._call_lookup_provider(code)
-        try:
-            self.db.dequeue_lookup(code)
-            self.db.mark_lookup_attempted(code)
-        except Exception:
-            pass
-        if info.get("lookup_status") == "found":
-            rec = self.db.record_scan(code, info, hits or [], 0, history=False)
-            if log:
-                self._log(f"{code}: refreshed — {rec.get('title') or '(no title)'}"
-                          + (f" · via {hits[0]}" if hits else ""))
-            if refresh:
-                self.refresh_list(prefer_code=code)
-            return rec
-        if log:
-            extra = f" ({err})" if had_error and err else ""
-            self._log(f"{code}: no online match{extra} — product info unchanged")
+        self._queue_refresh(code, log=log)
         if refresh:
             self.refresh_list(prefer_code=code)
-        return before
+        return self.db.get(code) or before
 
     def set_category_for_code(self, code: str, category: str) -> bool:
+        if self._guard_all_databases("edit categories"):
+            return False
         if not self._workflow_write_ok("edit categories"):
             return False
         category = (category or "").strip()
@@ -2028,6 +2684,8 @@ class InventoryMainWindow(QMainWindow):
         return True
 
     def _apply_category_from_selection(self) -> None:
+        if self._guard_all_databases("edit categories"):
+            return
         code = self.selected_code()
         if not code:
             return
@@ -2036,6 +2694,8 @@ class InventoryMainWindow(QMainWindow):
             self.set_category_for_code(code, category)
 
     def set_discontinued(self, codes: list[str], value) -> int:
+        if self._guard_all_databases("edit products"):
+            return 0
         if not self._workflow_write_ok("edit products"):
             return 0
         flag = idb.coerce_flag_safe(value, "discontinued") if not isinstance(value, bool) \
@@ -2054,6 +2714,8 @@ class InventoryMainWindow(QMainWindow):
         return updated
 
     def _toggle_discontinued_selected(self, checked: bool) -> None:
+        if self._guard_all_databases("edit products"):
+            return
         codes = self.selected_codes()
         if not codes:
             return
@@ -2089,6 +2751,8 @@ class InventoryMainWindow(QMainWindow):
         return new_rows, missing_rows
 
     def _reset_audit_marks(self, popup=None) -> None:
+        if self._guard_all_databases("run audits"):
+            return
         slug = self._current_slug()
         self._audit_marks.pop(slug, None)
         selected = self.selected_code()
@@ -2101,6 +2765,8 @@ class InventoryMainWindow(QMainWindow):
                 pass
 
     def toggle_audit_mode(self) -> None:
+        if self._guard_all_databases("run audits"):
+            return
         if not self._workflow_perm("canAuditCatalog", True):
             self._log("Workflow: audit catalog is not allowed for this account.")
             return
@@ -2127,6 +2793,8 @@ class InventoryMainWindow(QMainWindow):
                       "(existing quantities increment).")
 
     def toggle_inventory_audit_mode(self) -> None:
+        if self._guard_all_databases("run audits"):
+            return
         if not self._workflow_guard("run audit inventory", "canAuditInventory"):
             return
         self.inventory_audit_mode = not self.inventory_audit_mode
@@ -2154,6 +2822,8 @@ class InventoryMainWindow(QMainWindow):
             self._log("Audit inventory mode OFF — normal scanning.")
 
     def show_audit_anomalies(self):
+        if self._guard_all_databases("run audits"):
+            return None
         new_rows, missing_rows = self._audit_rows()
         dlg = AuditAnomaliesDialog(self, self, new_rows, missing_rows)
         self._anomalies_dialog = dlg
@@ -2231,6 +2901,9 @@ class InventoryMainWindow(QMainWindow):
     # Product details / manual add
     # ------------------------------------------------------------------
     def _save_product(self, upc: str, fields: dict, base_fields: dict | None = None):
+        if self._guard_all_databases("edit products"):
+            return False, ("All databases is a read-only view — choose one "
+                           "database to edit products.")
         if not self._workflow_write_ok("edit products"):
             return False, "Your workflow role only has read access to this aisle."
         before = self.db.get(upc)
@@ -2254,15 +2927,21 @@ class InventoryMainWindow(QMainWindow):
         return True, row
 
     def build_details_dialog(self, code: str):
+        if self._guard_all_databases("edit products"):
+            return None
         row = self.db.get(code)
         if not row:
             return None
         return ProductDetailsDialog(
             self, row, on_refresh=self.refresh_code, on_save=self._save_product,
             on_delete=self._delete_product_from_dialog,
-            categories=self.category_reg.list_categories())
+            categories=self.category_reg.list_categories(),
+            open_url=self._handle_open_url,
+            fetch_image=self._fetch_image)
 
     def show_details(self, code: str):
+        if self._guard_all_databases("edit products"):
+            return None
         if not self._workflow_write_ok("edit products"):
             return None
         dlg = self.build_details_dialog(code)
@@ -2272,6 +2951,8 @@ class InventoryMainWindow(QMainWindow):
         return dlg
 
     def show_selected_details(self) -> None:
+        if self._guard_all_databases("edit products"):
+            return
         if not self._workflow_write_ok("edit products"):
             return
         code = self.selected_code()
@@ -2279,6 +2960,9 @@ class InventoryMainWindow(QMainWindow):
             self.show_details(code)
 
     def manual_add_product(self, rec: dict):
+        if self._guard_all_databases("add products"):
+            return False, ("All databases is a read-only view — choose one "
+                           "database to add products.")
         if not self._workflow_write_ok("add products"):
             return False, "Your workflow role only has read access to this aisle."
         upc = idb.normalize_code(str((rec or {}).get("upc") or ""))
@@ -2322,6 +3006,8 @@ class InventoryMainWindow(QMainWindow):
         return True, row
 
     def _open_manual_add(self):
+        if self._guard_all_databases("add products"):
+            return None
         if not self._workflow_write_ok("add products"):
             return None
         dlg = ManualAddDialog(
@@ -2337,6 +3023,8 @@ class InventoryMainWindow(QMainWindow):
     # Undo history
     # ------------------------------------------------------------------
     def _show_undo_history(self):
+        if self._guard_all_databases("use Undo changes"):
+            return None
         if not self._workflow_guard("undo changes", "canWriteInventory"):
             return None
         dlg = UndoHistoryDialog(self, self.db, on_undone=self._after_undo_history)
@@ -2349,19 +3037,28 @@ class InventoryMainWindow(QMainWindow):
         self._log(message)
         if ok:
             self.refresh_list()
+            self._update_queue_status()
 
     # ------------------------------------------------------------------
     # Export
     # ------------------------------------------------------------------
+    def _export_rows_and_stem(self, kind: str):
+        if self._is_all_databases():
+            rows = [{k: v for k, v in r.items() if not k.startswith("_")}
+                    for r in (self._all_rows or self._collect_all_database_rows())]
+            return rows, "all-databases", "Nothing to export - all databases are empty."
+        rows = self.db.all_products()
+        stem = idb.slugify(self.label) or "inventory"
+        return rows, stem, "Nothing to export - database is empty."
+
     def _export_ui(self, kind: str) -> None:
         if not self._workflow_perm("canExport", True):
             self._log("Workflow: export is not allowed for this account.")
             return
-        rows = self.db.all_products()
+        rows, stem, empty_msg = self._export_rows_and_stem(kind)
         if not rows:
-            self._log("Nothing to export - database is empty.")
+            self._log(empty_msg)
             return
-        stem = idb.slugify(self.label) or "inventory"
         initial = str(Path(self.db_path).parent / f"{stem}.{kind}")
         path, _filter = QFileDialog.getSaveFileName(
             self, f"Export inventory as {kind.upper()}", initial,
@@ -2375,9 +3072,9 @@ class InventoryMainWindow(QMainWindow):
             self._log("Workflow: export is not allowed for this account.")
             return 0
         kind = (kind or "").lower()
-        rows = self.db.all_products()
+        rows, _stem, empty_msg = self._export_rows_and_stem(kind)
         if not rows:
-            self._log("Nothing to export - database is empty.")
+            self._log(empty_msg)
             return 0
         path = Path(path)
         if kind == "csv":
@@ -2507,6 +3204,15 @@ class InventoryMainWindow(QMainWindow):
                 "skipped": skipped, "errors": errors}
 
     def open_data_quality_product(self, db_slug: str, upc: str):
+        if self._is_all_databases():
+            self._all_databases_mode = False
+            self._all_rows = []
+            self._set_all_databases_controls(False)
+            if hasattr(self, "header_db_label"):
+                self.header_db_label.setText(self.label)
+            self._refresh_db_choices()
+            self._update_window_title()
+            self._update_queue_status()
         target_label = next(
             (lbl for lbl in self.registry.list_labels()
              if idb.slugify(lbl) == db_slug),
@@ -2520,36 +3226,161 @@ class InventoryMainWindow(QMainWindow):
         return row
 
     def _show_data_quality(self):
-        dlg = DataQualityDialog(self, self)
+        if self._guard_all_databases("use Data quality tools"):
+            return None
+        if self.live_mode:
+            self._log("Data quality tools are unavailable in Live Mode — exit "
+                      "Live Mode to use them locally (or use the web app).")
+            return None
+        if not self._workflow_write_ok("use Data quality tools"):
+            return None
+        dlg = open_data_quality_dialog(
+            self, self, url_opener=self._handle_open_url)
         self._data_quality_dialog = dlg
-        dlg.setModal(True)
-        dlg.show()
         return dlg
 
     # ------------------------------------------------------------------
-    # Clearly-labelled stubs (remaining later-wave tools; no network calls)
+    # Wired tools (price batches / category changes / CoPOS / categories)
     # ------------------------------------------------------------------
-    def _stub(self, key: str, title: str) -> str:
-        message = f"{title}: not wired in PySide6 port yet (no network calls)."
-        self.stub_log.append(key)
-        self._log(message)
-        return message
+    def _tool_handler(self, key: str):
+        return {
+            "price_batches": self._open_price_batches_ui,
+            "category_changes": self._open_category_changes_ui,
+            "copos_populate": self._open_copos_populate,
+            "manage_categories": self._manage_categories_ui,
+        }[key]
 
-    def stub_price_batches(self) -> str:
-        return self._stub("price_batches", "Price batches…")
+    @staticmethod
+    def _tool_tooltip(key: str) -> str:
+        return {
+            "price_batches": "Staged SRP/Cost price batches (manager/admin)",
+            "category_changes": "Category parity & approval requests",
+            "copos_populate": "Preview CoPOS item fields and apply changes",
+            "manage_categories": "Rename or delete categories across databases",
+        }.get(key, "")
 
-    def stub_category_changes(self) -> str:
-        return self._stub("category_changes", "Category changes…")
+    def _open_price_batches_ui(self, **kwargs):
+        existing = self._price_batches_window
+        if existing is not None:
+            try:
+                if existing.isVisible():
+                    existing.raise_()
+                    existing.activateWindow()
+                    refresh = getattr(existing, "refresh_all", None)
+                    if callable(refresh):
+                        refresh()
+                    return existing
+            except Exception:
+                pass
+        client = kwargs.get("client") if "client" in kwargs else self.workflow_client
+        identity = (kwargs.get("identity") if "identity" in kwargs
+                    else self.workflow_identity)
+        on_identity = (kwargs.get("on_identity") if "on_identity" in kwargs
+                       else self._on_workflow_identity)
+        win = open_price_batches_window(
+            self, app=self, client=client or self.workflow_client,
+            identity=identity, on_identity=on_identity)
+        self._price_batches_window = win
+        return win
 
-    def stub_copos_populate(self) -> str:
-        return self._stub("copos_populate", "Populate from CoPOS…")
+    def _open_category_changes_ui(self, **kwargs):
+        existing = self._category_changes_window
+        if existing is not None:
+            try:
+                if existing.isVisible():
+                    existing.raise_()
+                    existing.activateWindow()
+                    refresh = getattr(existing, "refresh_all", None)
+                    if callable(refresh):
+                        refresh()
+                    return existing
+            except Exception:
+                pass
+        client = kwargs.get("client") if "client" in kwargs else self.workflow_client
+        identity = (kwargs.get("identity") if "identity" in kwargs
+                    else self.workflow_identity)
+        on_identity = (kwargs.get("on_identity") if "on_identity" in kwargs
+                       else self._on_workflow_identity)
+        win = open_category_changes_window(
+            self, app=self, client=client or self.workflow_client,
+            identity=identity, on_identity=on_identity)
+        self._category_changes_window = win
+        return win
 
-    def stub_manage_categories(self) -> str:
-        return self._stub("manage_categories", "Manage categories…")
+    def _open_copos_populate(self):
+        if self._guard_all_databases("use Populate from CoPOS"):
+            return None
+        if self.live_mode:
+            self._log("Populate from CoPOS is unavailable in Live Mode — exit "
+                      "Live Mode to use it.")
+            return None
+        if not self._workflow_write_ok("populate from CoPOS"):
+            return None
+        return open_copos_populate_dialog(self, copos_db=self.copos_db_path)
+
+    def _handle_open_url(self, url):
+        """Open a URL via injected callback, legacy link callback, or browser."""
+        if callable(self.open_url_callback):
+            try:
+                return self.open_url_callback(url)
+            except Exception:
+                pass
+        if callable(self.open_link_callback):
+            try:
+                return self.open_link_callback(url, {"link": url,
+                                                     "source": "external"})
+            except TypeError:
+                try:
+                    return self.open_link_callback(url)
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        return QDesktopServices.openUrl(QUrl(str(url)))
+
+    # Backward-compatible names (delegate to the wired tools; no stub log).
+    def stub_price_batches(self):
+        return self._open_price_batches_ui()
+
+    def stub_category_changes(self):
+        return self._open_category_changes_ui()
+
+    def stub_copos_populate(self):
+        return self._open_copos_populate()
+
+    def stub_manage_categories(self):
+        return self._manage_categories_ui()
 
     # ------------------------------------------------------------------
     # Close hooks
     # ------------------------------------------------------------------
+    def _shutdown_lookup_queue(self) -> None:
+        try:
+            self._lookup_poll_timer.stop()
+        except Exception:
+            pass
+        for jobs in list(self._pending_jobs.values()):
+            for job in jobs.values():
+                if isinstance(job, dict):
+                    job["cancelled"] = True
+        self._pending_jobs.clear()
+        try:
+            while True:
+                self._lookup_queue.get_nowait()
+        except queue.Empty:
+            pass
+        try:
+            self._lookup_queue.put(None)
+        except Exception:
+            pass
+        worker = self._lookup_worker
+        if worker is not None:
+            try:
+                if worker.is_alive():
+                    worker.join(timeout=1.0)
+            except Exception:
+                pass
+
     def prepare_close(self) -> None:
         if self._db_closed:
             return
@@ -2558,6 +3389,7 @@ class InventoryMainWindow(QMainWindow):
             self._live_refresh_timer.stop()
         except Exception:
             pass
+        self._shutdown_lookup_queue()
         agent = getattr(self, "cloud_agent", None)
         if agent is not None:
             try:
@@ -2597,6 +3429,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--spoilage-db", default=None,
                         help="optional local Spoilage Tracker SQLite store for "
                              "audit inventory dated-stock comparison")
+    parser.add_argument("--copos-db", default=None,
+                        help="optional CoPOS sim SQLite store for Populate from CoPOS")
     parser.add_argument("--offline", dest="offline", action="store_true",
                         default=True,
                         help="offline mode (default; no network lookups)")
@@ -2636,6 +3470,8 @@ def main(argv=None) -> int:
         spoilage_db_path=args.spoilage_db,
         lookup_provider=provider,
         offline=offline,
+        copos_db_path=args.copos_db,
+        fetch_image=(None if offline else default_fetch_image),
         workflow_state_path=args.workflow_session,
         cloud_config_path=args.cloud_config,
     )

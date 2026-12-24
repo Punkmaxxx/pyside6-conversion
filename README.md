@@ -5,25 +5,28 @@ Staging repo for porting the Grocery Suite desktop apps from Tkinter to
 UIs in `apps/` while **reusing the untouched upstream data/logic modules
 read-only** — no existing repo is modified, forked, or synced from here.
 
-> New repo: `github.com/Punkmaxxx/pyside6-conversion` (private staging).
-> License: AGPL-3.0-or-later (same as the suite).
+> Repo: `github.com/Punkmaxxx/pyside6-conversion` (private staging; flip
+> visibility when ready). License: AGPL-3.0-or-later.
 
-## Current status (verified December 22, 2026)
+## Current status (verified December 23, 2026)
 
 | App | Port | Upstream data layer (read-only) | Tests |
 |---|---|---|---|
-| Spoilage Tracker | `apps/spoilage/` | `../spoilage-tracker` (`spoilage_db`, `inventory_parity`, `spoilage_mail`, `spoilage_sync`) | **21/21** |
-| Barcode Inventory scanner | `apps/inventory/` | `../barcode-inventory` (`inventory_db`, `data_quality`, `spoilage_bridge`) | **28/28** |
-| CoPOS terminal simulator | `apps/copos_sim/` | `../copos-sim` (`copos_sim_db`, `copos_sources`) | **26/26** |
-| CoPOS file bridge | `apps/copos_bridge/` | `../copos-bridge` (`translator`, `normalize`, `copos_formats`, `store`, `backups`, optional `copos_amend`) | **26/26** |
-| Shared framework | `suiteqt/` | — | **18/18** |
+| Spoilage Tracker | `apps/spoilage/` | `../spoilage-tracker` (`spoilage_db`, `inventory_parity`, `spoilage_mail`, `spoilage_sync`, `workflow_client`) | **42/42** |
+| Barcode Inventory scanner | `apps/inventory/` | `../barcode-inventory` (`inventory_db`, `data_quality`, `spoilage_bridge`, `workflow_client`, `cloud_sync`) | **161/161** |
+| CoPOS terminal simulator | `apps/copos_sim/` | `../copos-sim` (`copos_sim_db`, `copos_sources`) | **33/33** |
+| CoPOS file bridge | `apps/copos_bridge/` | `../copos-bridge` (`translator`, `normalize`, `copos_formats`, `store`, `backups`, optional `copos_amend`) | **34/34** |
+| Shared framework + workflow UI | `suiteqt/` → `tests/` | — | **32/32** (18 framework + 14 workflow UI) |
 | Cross-app integration | `tests/test_integration.py` | all four ports chained end-to-end | **4/4** |
-| **Total** | | | **123/123 passing** |
+| **Total** | | | **306/306 passing** |
 
-Every suite runs headless with `QT_QPA_PLATFORM=offscreen` against synthetic
-temp SQLite fixtures (no real store data, no network). The upstream repos were
-left unchanged; `barcode-inventory`, `spoilage-tracker`, `copos-sim` and
-`copos-bridge` show no changes from this work.
+Every suite runs headless (`QT_QPA_PLATFORM=offscreen`) against synthetic temp
+SQLite fixtures — no real store data, no network calls, no secrets. All four
+upstream repos remain clean/unchanged.
+
+Git history: `ef9352b` initial ports → `442dacb` parity wave 1 → `bca2d39`
+wave 2a modules → latest `Parity wave 2b` (inventory app-core wiring + all-databases
++ lookup queue + image/GS1 details). See `git log`.
 
 ## Quick start
 
@@ -35,98 +38,83 @@ cd pyside6-conversion
 ./run.sh copos-sim              # blue-screen terminal simulator (use --demo to seed)
 ./run.sh copos-bridge           # Export → CoPOS / Import ← CoPOS / Amend CoPOS DB tabs
 
-./scripts/run_tests.sh          # all suites offscreen (123 tests)
+./scripts/run_tests.sh          # all 306 tests offscreen
 ```
 
-Each app also accepts `--help` for explicit DB/path flags. The shared venv
-`.venv/` (Python 3.14 + PySide6 6.12) is gitignored; `run.sh` bootstraps it if
-missing (via `uv` or `venv` + pip).
+Each app accepts `--help` for DB/path flags. The shared venv `.venv/` (Python
+3.14 + PySide6 6.12) is gitignored; `run.sh` bootstraps it if missing.
 
-Upstream repos are found as siblings of this folder (`../barcode-inventory`,
-`../spoilage-tracker`, `../copos-sim`, `../copos-bridge`); override with env
-`INVENTORY_REPO`, `SPOILAGE_REPO`, `COPOS_SIM_REPO`, `COPOS_BRIDGE_REPO`, or set
+Upstream repos are found as siblings of this folder; override with env
+`INVENTORY_REPO`, `SPOILAGE_REPO`, `COPOS_SIM_REPO`, `COPOS_BRIDGE_REPO`, or
 `SUITE_ROOT`.
 
 ## What exists
 
-- **`suiteqt/`** — shared PySide6 layer:
-  `theme.py` (light macOS-inspired `PAL`/QSS + `apply_theme`), `models.py`
-  (generic `Column`/`ListTableModel`, sort/table helpers), `widgets.py`
-  (`ActivityLog`, `KpiCard`, `StatusPillDelegate`, label/button factories),
-  `scan.py` (`ScannerBurstFilter` for HID barcode wedges), `dialogs.py`
-  (`BaseDialog`, `PromptDialog`, `TextReportDialog`), `workers.py`
-  (`FunctionWorker`/`start_worker` QThread helper), `upstream.py` (locates +
-  imports sibling upstream repos and locates their paths).
-- **`apps/spoilage/`** — full staging / inventory-check / throw-away /
-  audit-stock / details-notes / undo / expiring-report workflow, parity mirror
-  onto Barcode Inventory DBs, report-email recipients dialog + send worker,
-  cloud/GitHub sync worker. Workflow roles/inbox and the automatic background
-  tick are the remaining gaps (see app README).
-- **`apps/inventory/`** — labeled database registry (New/Edit databases with
-  reorder/copy/rename/delete, Default protected), scan flow with pluggable
-  lookup (offline default, `--online` opt-in), product details/edit/manual
-  add/delete, undo history, Audit catalog marks/anomalies, 3-stage Audit
-  inventory override reading spoilage dated stock + Spoilage-check deep link,
-  data-quality dialog, export CSV/JSON. Price batches, category changes,
-  workflow, cloud Sync Data, CoPOS populate and manage-categories
-  rename/remove are clearly-labelled stubs (see app README).
-- **`apps/copos_sim/`** — CoPOS blue-screen terminal look over `CoPOSSim`:
-  source bar (`copos` read/write ⇄ `app` read-only), numbered menus + command
-  prompt, register (ring/qty/price override/sale price windows/tenders/return/
-  void/price check), items CRUD/search/sort/merge, categories, inventory
-  counts, pricing/margin, locations, reports, import/export/backup/counts/
-  calculator/help.
-- **`apps/copos_bridge/`** — three-tab bridge over upstream translator/store/
-  backup logic: Export → CoPOS (source scope, category mapping editor +
-  auto-map/reset, preview, ITMCAT/ITEMS###/IPTMP### generation, ZIP, add to
-  import), Import ← CoPOS (file kinds, field presets, preview/apply with
-  backups, counts compare/apply), Amend CoPOS DB (preview, ack gate, backup,
-  backups dialog restore/delete/prune; self-disables if upstream local-WIP
-  `copos_amend` is unavailable).
+- **`suiteqt/`** — shared layer: light macOS `theme`, generic `models`
+  (`Column`/`ListTableModel`/sort helpers), `widgets` (`ActivityLog`, KPI cards,
+  status-pill delegate), `scan` (`ScannerBurstFilter`), `dialogs`
+  (`BaseDialog`, `PromptDialog`, `TextReportDialog`), `workers`
+  (`FunctionWorker`), `workflow_ui` (full login/inbox/tasks/activity/users/
+  access-log window), `upstream` repo loader.
+- **`apps/spoilage/`** — full Spoilage Tracker parity: merged listing, delivery/
+  inventory-check/throw-away/audit/details-notes/undo/expiring-report, stock
+  parity mirror, workflow identity/roles/permissions/badge/source filtering,
+  recipients dialog local + cloud schedule sync, email/sync workers, 15s
+  scheduler (scheduled email + auto/pull sync), final shutdown sync, deep links.
+- **`apps/inventory/`** — full Barcode Inventory parity: registry + Edit
+  databases, All databases read-only view, scan + background persisted lookup
+  queue (per-DB FIFO, resume, queue status label, retries), product details with
+  image/GS1 actions + optional thumbnail, details/edit/manual add/delete, undo,
+  Audit catalog + 3-stage Audit inventory override (spoilage dated stock + deep
+  link), CoPOS populate, manage categories rename/delete, price batches,
+  category changes, full data-quality & enrichment UI (duplicates/missing/GS1,
+  cross-aisle + external previews), shared workflow UI/permissions, Sync Data
+  dialog, Live Mode/LiveInventoryDB, export CSV/JSON.
+- **`apps/copos_sim/`** — CoPOS blue-screen terminal simulator parity: source
+  switch (read/write CoPOS ⇄ read-only App), menus/command prompt, register
+  (ring/qty/price override/tenders/return/void/price check), items CRUD/search/
+  sort/merge, categories, inventory, pricing, locations, reports, import/export/
+  backup/constants/replace-text/calculator/help.
+- **`apps/copos_bridge/`** — three-tab parity: Export → CoPOS (scope, mapping
+  editor + overrides, preview, ITMCAT/ITEMS###/IPTMP### + ZIP, add-to-import),
+  Import ← CoPOS (files/kind detection/XLSX, field presets, preview/apply with
+  backups, counts compare/apply), Amend CoPOS DB (preview/ack/apply/backups
+  restore/delete/prune; self-disables if upstream `copos_amend` unavailable).
+
+## Remaining gaps (handoff)
+
+- **Inventory local-mode CloudAgent** outbox/background auto-sync + exit merge
+  not wired (manual Sync Data + Live Mode done; guarded enqueue hooks exist for
+  categories/moves/cloud items).
+- Upstream inventory toolbar **"Move to:" bulk move** and **inline table
+  category cell editor** not ported.
+- Online lookup / image fetch are **opt-in** (`--online` or injected
+  provider/`fetch_image`); default is offline/safe.
+- CoPOS bridge: desktop-local only (no cloud path); depends on local-WIP
+  `copos_amend.py` (tab disables if absent). CoPOS sim deliberate deviations are
+  documented in `apps/copos_sim/README.md` (native dialogs covered via methods,
+  price-override input extra, layout approximations).
+- Packaging/screenshot helpers and porting the ports back into upstream repos /
+  monorepos are next (see `docs/PORTING.md`).
 
 ## Parity & integration verification
 
-- Each port's tests compare UI outcomes against direct calls to the same
-  upstream APIs (export files byte-for-byte, DB rows, CAS/rev, stock parity
-  fields, sort semantics, validation messages).
-- `tests/test_integration.py` chains the ports through isolated subprocess
-  workers (`tests/_helpers/port_ops.py`):
-  1. inventory port creates an aisle DB + product → CoPOS bridge exports
-     CoPOS files → amends them into a CoPOS DB (with backup) → simulator port
-     lists, rings and tenders the new item.
-  2. inventory port product → spoilage port logs shelf+backstock lots → stock
-     parity mirrors into the inventory DB → inventory port reads spoilage
-     dated stock, performs a 3-stage audit override, and emits the Spoilage
-     check deep link + desktop args.
-  3. every port's CLI `--help` runs clean; all four upstream data layers
-     resolve and import.
-
-See [`docs/PARITY.md`](docs/PARITY.md) for the per-app feature/stub matrix and
-[`docs/PORTING.md`](docs/PORTING.md) for the downstream integration plan (how
-these ports flow back into `barcode-inventory`, `spoilage-tracker`, `copos-sim`,
-`copos-bridge`, `grocerystack`/`groceryslim`, `.deb` packaging and Windows
-executables).
-
-## Suggested GUI features for later
-
-[`docs/GUI_FEATURE_IDEAS.md`](docs/GUI_FEATURE_IDEAS.md) lists pragmatic
-PySide6 features enabled by the new stack, ranked by effort: status pills
-everywhere, QSettings window/column persistence, Ctrl+F / shortcut layer,
-column show/hide/reorder, copy cell/row, non-blocking toasts, dark-mode toggle,
-CSV/CoPOS drag-and-drop, multi-select bulk actions, saved filter chips,
-expiry dashboard/tray alerts, inline cell editing, print-to-PDF, and an
-optional unified suite shell. Start with the quick wins; defer the suite shell
-until ports are merged upstream.
+- Per-port suites drive real window/dialog methods and compare against direct
+  upstream API calls (export files byte-for-byte, DB rows, CAS/rev, stock parity,
+  sort/validation/undo semantics).
+- `tests/test_integration.py` chains ports via isolated subprocess workers
+  (`tests/_helpers/port_ops.py`): inventory → bridge export/amend → CoPOS DB →
+  simulator sale; inventory ⇄ spoilage stock parity → dated stock → audit
+  override → deep link; all CLI `--help`; all upstream imports.
+- `docs/PARITY.md` has the updated per-app matrix/test totals; `docs/PORTING.md`
+  describes merging back into upstream, monorepos, `.deb` and Windows builds;
+  `docs/GUI_FEATURE_IDEAS.md` lists ranked PySide6 UX follow-ups.
 
 ## Repo hygiene / data safety
 
-- Public-safe: only synthetic products/UPCs and placeholder invalid domains
-  (`example.invalid`) appear in code, tests and docs.
-- Runtime data goes to ignored `apps/*/data/` (SQLite backups of local data or
-  auto-seeded synthetics) — never committed; `*.db`, `**/data/`, `.venv`,
-  `__pycache__`, `**/results/` are in `.gitignore`.
-- No tests or app starts touch the network. The inventory `--online` flag is
-  opt-in for the upstream lookup chain; cloud sync/email are only invoked by
-  explicit actions against configured config paths.
-- Upstream data/logic modules remain owned by their original repos; `suiteqt`
-  and each app's UI files are the only code added here.
+- Public-safe: synthetic 999-prefixed GTINs, `example.invalid` domains only;
+  no real store data, secrets, emails, or absolute local paths.
+- Runtime data lives in ignored `apps/*/data/`; `.gitignore` covers `*.db`,
+  `**/data/`, `.venv`, `__pycache__`, `**/results/`.
+- No tests/app starts hit the network. Upstream repos remain owned by their
+  originals; only `suiteqt` + app UI code live here.

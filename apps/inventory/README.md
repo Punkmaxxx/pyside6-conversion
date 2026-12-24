@@ -37,6 +37,8 @@ CLI flags:
 --label NAME           labeled database to open (e.g. an aisle)
 --spoilage-db PATH     optional local Spoilage Tracker SQLite store used by
                        Audit inventory dated-stock comparison
+--copos-db PATH        optional CoPOS sim SQLite store for Populate from CoPOS
+                       (default: local copos-sim.db copy/read-only fallback)
 --offline              offline mode — default true; no network lookups
 --online               opt-in: use the upstream online lookup chain
 --workflow-session PATH  workflow session cache file (default:
@@ -70,8 +72,9 @@ via the SQLite backup API; upstream files are opened read-only):
   bursts via `suiteqt.scan.ScannerBurstFilter`; pluggable lookup provider
   interface (`lookup_provider(code) -> info, hits`). Default provider is an
   offline stub returning `not_found`, so tests and normal use never hit the
-  network. Existing `found` rows increment quantity (`record_scan`), unknown
-  codes are saved immediately as `not_found` and then looked up.
+  network. Existing `found` rows increment quantity (`record_scan`); unknown
+  codes are saved immediately as `not_found` and queued for the background
+  lookup worker (see **Lookup queue** below).
 - **Product table**: columns `UPC/EAN, Product, Brand, Category, Size, SRP,
   Cost, Qty, Database` with upstream sort semantics (case-insensitive text,
   numeric qty/srp/cost); amber not-found tint unless `manually_populated=1`;
@@ -84,7 +87,14 @@ via the SQLite backup API; upstream files are opened read-only):
   manually_populated, description, allergens, ingredients, nutrition JSON);
   live **Shelf + Back must equal quantity** stock warning; numeric/negative/JSON
   validation; save sends only changed fields with CAS `base_fields` through
-  `InventoryDB.update_fields`; delete with confirm callback.
+  `InventoryDB.update_fields`; delete with confirm callback. Buttons **GS1
+  lookup ↗** (always) and **Open product image** (only for valid http/https
+  URLs with a host) call an injectable `open_url` callback (default
+  `QDesktopServices`; app passes `open_url_callback`/legacy
+  `open_link_callback`). Optional thumbnail (180 px `QPixmap`, no Pillow) only
+  when `fetch_image` is supplied (`dialogs.default_fetch_image` is the opt-in
+  urllib User-Agent fetcher, wired only with `--online`; tests inject fake
+  bytes/QPixmap or leave `fetch_image=None` so no network is touched).
 - **Manual add product dialog**: create a row by hand with stock split defaults
   (blank shelf/back derives shelf=quantity, back=0); duplicate UPC refused.
 - **Undo history dialog**: last 10 edits for the desktop user from
@@ -112,11 +122,50 @@ via the SQLite backup API; upstream files are opened read-only):
   to a pluggable callback; default logs the link with a placeholder base URL
   (`https://spoilage.example.invalid`, configurable via `spoilage_base_url`).
   No external app is launched.
-- **Data quality dialog** (minimal functional subset using upstream
-  `data_quality`): cross-database report of duplicates, missing vendor/cost/
-  category, invalid GTINs; **Fill empty fields from other aisles** uses
-  `build_cross_aisle_preview` + `recheck_proposal` and never overwrites a filled
-  field; **Open selected product** jumps to that database row.
+- **Data quality dialog** (`dq_ui.py`, full PySide6 port of the upstream
+  report/enrichment UI using upstream `data_quality`): Duplicates / Missing
+  fields / GS1 validation tabs; keeper selection, fill-from-keeper, move
+  duplicate to another aisle, explicit confirmed duplicate removal, cross-aisle
+  and external enrichment previews (injectable `external_lookup`), GS1 Verified
+  open, jump-to-product, filter/reload; applies only still-empty fields via
+  `recheck_proposal` and never overwrites existing values. The app opens it
+  through `open_data_quality_dialog` with guards (all-databases / Live Mode /
+  workflow write access) and injects its URL opener.
+- **All databases read-only view**: the Database combobox starts with **All
+  databases**; selecting it combines every workflow-allowed registry DB into
+  one non-editable table (`_db_label` / `_db_slug` / unique
+  `slug::upc` row keys), shows the **Database** column, filters across
+  UPC/product/brand/category/GPC/database label+slug, sorts, aggregates stats,
+  exports all rows (CSV/JSON), and disables/guards every mutating control with
+  `All databases is a read-only view — choose one database to <action>.`
+  Selecting a database label (or calling `_switch_db`) exits the view and
+  restores editing controls; Live Mode refuses the combined view.
+- **Lookup queue (background, per database)**: unknown scans and manual
+  re-lookups queue FIFO jobs keyed by DB slug (`_pending_jobs`,
+  `queue.Queue`, daemon worker thread, 120 ms Qt timer polling results),
+  persist `pending_lookups` markers in each SQLite file, dedupe already-pending
+  codes, retry failed (`had_error`) lookups up to 3 attempts with injectable
+  backoff (`lookup_retry_delay` / `lookup_sleep`, set 0 in tests), apply results
+  to the job's database even after switching away/non-current (`[Label] `
+  prefix, current list refresh only when current), dequeue + mark
+  `lookup_attempted_at`, forward to `cloud_agent.enqueue_lookup` when present,
+  cancel on product delete / DB clear+delete, move on DB rename, and resume
+  persisted queues at startup (`Resumed N pending product lookups from saved
+  queues.`, orphan markers cleaned). Found results log title/brand/size/
+  category/`via source`/qty; misses log error note + qty + re-scan hint + GS1
+  Verified URL. Header status label shows single/multi per-DB pending queues
+  (current first), Live Mode statuses, or `All databases — view only`; close
+  cancels/stops the worker + timer and joins the thread.
+- **Wired tools**: Tools dropdown and menu bar expose **Price batches…**,
+  **Category changes…** (real `workflow_tools` windows with manager/admin access
+  and window reuse/refresh), **Populate from CoPOS…** (button in the audit/tools
+  row; `copos_populate_qt` dialog with guards all-databases/Live Mode/workflow
+  write; `--copos-db` / `copos_db_path`), and **Manage categories…** (button
+  next to Add category; `category_manage` dialog + app `rename_category` /
+  `delete_category` / `local_category_usage_counts` / cloud queue forwarding;
+  guards all-databases/Live Mode/canAddCategory). The Workflow window hooks now
+  open the real price-batch / category-change windows. No tool advertises or
+  logs “not wired” anymore.
 - **Category presets**: upstream `CategoryRegistry` (`categories.json` in the
   registry folder) with Add category prompt; details dialog uses the preset
   combo.
@@ -141,8 +190,7 @@ via the SQLite backup API; upstream files are opened read-only):
   buttons (scan/Add, New/Edit databases, Add category, Sync Data, Live Mode,
   audit modes, Undo, export, action buttons, category combo, discontinued
   checkbox, details) and every service action with the same read-only /
-  no-access / permission-denied log messages. Price batches… / Categories…
-  hooks call the app's remaining stubs for now. `_on_workflow_identity`
+  no-access / permission-denied log messages. `_on_workflow_identity`
   updates identity, badge, controls and refresh; `_open_workflow_ui` reuses and
   refreshes an existing visible window.
 - **Sync Data dialog (wave 1)**: toolbar **Sync Data** opens the exact upstream
@@ -182,34 +230,31 @@ via the SQLite backup API; upstream files are opened read-only):
 | Workflow identity + per-aisle/permission gating, badge, cached session restore | `scanner_app.py` workflow sections / `workflow_client.py` | `apps/inventory/app.py` + bridge `workflow_client` |
 | Sync Data dialog (4 modes, config, worker progress polling, wipe confirm, logs, reopen DB) | `scanner_app.py` `SyncDataDialog` / `cloud_sync.py` | `apps/inventory/cloud_ui.py` `SyncDataDialog` + app hooks |
 | Live Mode + mirror DB + conflict dialog + polling refresh | `scanner_app.py` `LiveInventoryDB`, `LiveConflictDialog`, `_live_*` | `apps/inventory/cloud_ui.py` + `app.py` `_live_*` with injectable `cloud_api` |
+| Price batches / category changes windows | `price_batches_ui.py`, `category_changes_ui.py` | `apps/inventory/workflow_tools.py` + app tool handlers/hooks |
+| CoPOS populate dialog | `copos_populate_ui.py` | `apps/inventory/copos_populate_qt.py` + `--copos-db` |
+| Manage categories dialog/actions | `scanner_app.py` category stack | `apps/inventory/category_manage.py` + app delegates |
+| Rich data quality & enrichment dialog | `data_quality_ui.py` | `apps/inventory/dq_ui.py` + `open_data_quality_dialog` |
+| All databases read-only view + guards | `scanner_app.py` all-databases section | `apps/inventory/app.py` `_is_all_databases` / `_collect_all_database_rows` / controls |
+| Background per-DB lookup queue + resume/status | `scanner_app.py` `_queue_worker` / `_resume_pending_lookups` | `apps/inventory/app.py` queue worker/QTimer/status |
+| Product details GS1 + image + thumbnail | `scanner_app.py` `DetailPopover` | `apps/inventory/dialogs.py` `ProductDetailsDialog` |
 
-## Clearly-labelled stubs / gaps (remaining later-wave items)
+## Remaining deliberate gaps
 
-Menu/Tools actions with tooltip `not wired in PySide6 port yet — no network calls.`;
-invoking each logs that message and appends to `stub_log` without touching the
-network:
-
-- **Price batches…** — stub (upstream module is Tk UI; workflow hook wired).
-- **Category changes…** — stub (upstream module is Tk UI; workflow hook wired).
-- **Populate from CoPOS…** — stub (upstream module is Tk UI + CoPOS; not ported).
-- **Manage categories…** — stub (add category is functional via the
-  `＋ Add category` prompt; rename/remove UI is not ported).
-
-Other deliberate gaps:
-
-- Lookup is synchronous with a single pluggable provider. There is no
-  background lookup queue worker; each scan performs the provider call inline
-  and clears the local `pending_lookups` marker (marked `lookup_attempted_at`).
-  `--online` opts into upstream `lookup_chain`; default is offline.
-- No image thumbnail fetch, no GS1 browser link, no "Move to database…"
-  bulk-category UI, no all-databases view.
-- Data quality external online enrichment and duplicate removal are not ported
-  (cross-aisle fill + jump-to-product are).
-- Background `cloud_agent` auto-pull and exit-time merge are not ported; Sync
-  Data runs manually and Live Mode is synchronous (cloud calls are injectable;
-  `_cloud_pause_for_manual` / `_cloud_resume_after_manual` / `_stop_cloud_agent`
-  hooks are in place for a future agent).
-- No `--shot` screenshot helper and no packaging.
+- Background `cloud_agent` auto-pull/outbox and exit-time merge are not ported;
+  Sync Data runs manually, Live Mode is synchronous (cloud calls are injectable),
+  and `_cloud_pause_for_manual` / `_cloud_resume_after_manual` /
+  `_stop_cloud_agent` hooks plus guarded `cloud_agent.enqueue_lookup` /
+  `enqueue_category_rename` / `enqueue_category_delete` forwarding are in place
+  for a future agent.
+- Online lookups and product-image thumbnail fetches require opt-in (`--online`,
+  or injecting `lookup_provider` / `fetch_image`); offline remains the default
+  and tests stay network-free. The lookup provider is a single pluggable callable
+  rather than upstream `lookup_chain` unless `--online` is passed.
+- The toolbar **Move to:** bulk-database-move button and inline table category
+  editor are not ported (Data quality's move duplicate/fill/move-to-aisle flows,
+  category dropdown for selected row, and details/dialogs are).
+- No `--shot` screenshot helper and no packaging (handled by the slim/stack
+  monorepos).
 
 ## Upstream modules reused
 
@@ -238,29 +283,38 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s apps/inventor
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests -p 'test_workflow_ui.py' -v
 ```
 
-Result: **apps/inventory 49 tests — OK** and **workflow UI 14 tests — OK**
-(Qt offscreen, tempfile databases/config/session paths, fakes for workflow
-client and cloud ops, no network, no real store data). Coverage includes the
-original 28 behaviors (registry, scanning, details, manual add, delete,
-search/sort/audit modes, undo, export, data quality, CLI/demo, parity
-round-trip, remaining stubs with sockets blocked) plus workflow permission
-keys/defaults, badge/identity callbacks, cached session restore, blocked
-actions/logs, allowed actions, workflow window opener contract + reuse, Sync
-Data modes/config/validation/worker/confirm/error/reopen, and Live Mode
-toggle/mirror/scan/edit/delete/conflict/relookup/polling/close with fake cloud
-operations.
+Result: **apps/inventory 161 tests — OK** (Qt offscreen, tempfile
+databases/config/session paths, fakes for workflow client / cloud ops /
+lookup provider / fetchers, no network, no real store data) and **workflow UI
+14 tests — OK**. The inventory suite includes 49 app/core tests, 20
+workflow tools, 18 CoPOS populate, 16 category management, 20 data quality UI,
+plus 38 parity-wave tests covering wired tool actions/guards/window reuse,
+All databases view (rows/search/sort/stats/guards/disabled controls/export/
+exit/workflow filtering), the background lookup queue (queue status, dedupe,
+persisted resume/cleanup, FIFO + retries/backoff, cross-DB prefix apply,
+delete/clear/rename cancellation, found/error/GS1 logs, re-lookup/cloud agent
+enqueue, clean shutdown), and product details GS1/image/thumbnail actions.
 
 ## File map
 
 | File | Purpose |
 |---|---|
-| `app.py` | `InventoryMainWindow` + CLI (`build_parser`, `main`, demo seed, offline provider), workflow identity/permissions + sync/live handlers |
-| `dialogs.py` | Product details, Edit databases, Audit inventory override, Undo history, Audit anomalies, Manual add, Data quality |
+| `app.py` | `InventoryMainWindow` + CLI (`build_parser`, `main`, demo seed, offline provider), workflow identity/permissions, sync/live handlers, background lookup queue, All databases view, tool wiring |
+| `workflow_tools.py` | Price batches + category changes PySide6 windows/openers |
+| `copos_populate_qt.py` | Populate from CoPOS dialog (workflow/local copos-sim lookup, apply plans) |
+| `category_manage.py` | Category usage counts, rename/delete helpers + Manage categories dialog |
+| `dq_ui.py` | Rich Data quality & enrichment dialog + openers/helpers |
+| `dialogs.py` | Product details (GS1/image/thumbnail), Edit databases, Audit inventory override, Undo history, Audit anomalies, Manual add, legacy simplified Data quality |
 | `cloud_ui.py` | `SyncDataDialog`, `LiveConflictDialog`, `LiveInventoryDB` |
 | `models.py` | Table columns, row tints/tags, sort/filter helpers, anomaly/DQ rows, deep-link/args builders |
 | `bridge.py` | Loads upstream `inventory_db`, `data_quality`, `spoilage_bridge`, `workflow_client`, `cloud_sync` via `suiteqt.upstream` |
 | `prepare_demo.py` | Optional SQLite-backup copy of sibling upstream DBs into git-ignored `data/` |
-| `tests/test_inventory_port.py` | 49 offscreen tests |
+| `tests/test_inventory_port.py` | 49 offscreen app/core/workflow/sync/live tests |
+| `tests/test_workflow_tools.py` | 20 offscreen tests |
+| `tests/test_copos_populate_port.py` | 18 offscreen tests |
+| `tests/test_category_manage_port.py` | 16 offscreen tests |
+| `tests/test_dq_ui.py` | 20 offscreen tests |
+| `tests/test_parity_wave.py` | 38 offscreen parity-wave tests (tools/all-view/queue/details) |
 | `../../tests/test_workflow_ui.py` | 14 offscreen tests for `suiteqt.workflow_ui` |
 | `run.sh` | Launcher wrapper |
 | `.gitignore` | Ignores `data/` and caches |

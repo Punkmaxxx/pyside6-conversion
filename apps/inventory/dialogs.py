@@ -9,8 +9,13 @@ from __future__ import annotations
 
 import inspect
 import json
+import queue
+import threading
+import urllib.parse
+import urllib.request
 
-from PySide6.QtCore import QItemSelectionModel, QTimer, Qt
+from PySide6.QtCore import QItemSelectionModel, QTimer, Qt, QUrl
+from PySide6.QtGui import QDesktopServices, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -57,6 +62,32 @@ from models import (
 
 
 # ── Product details dialog (DetailPopover equivalent) ────────────────
+def default_fetch_image(url: str, timeout: float = 10.0) -> bytes:
+    """Fetch image bytes with the upstream User-Agent (opt-in only).
+
+    Never called unless explicitly supplied as ``fetch_image`` (e.g. via
+    ``--online`` in the CLI or an injected test double).  Raises on failure.
+    """
+    req = urllib.request.Request(
+        str(url), headers={"User-Agent": "BarcodeInventoryApp/1.0"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read()
+
+
+def valid_image_url(value) -> str:
+    """Return the normalized http(s) URL, or '' when invalid/malformed."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    try:
+        parts = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return ""
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return ""
+    return parts.geturl()
+
+
 class ProductDetailsDialog(BaseDialog):
     """Editable product-details dialog (opened by double-clicking a row).
 
@@ -69,12 +100,23 @@ class ProductDetailsDialog(BaseDialog):
     FLAG_FIELDS = ("discontinued", "manually_populated")
 
     def __init__(self, parent, row: dict, on_refresh=None, on_save=None,
-                 on_delete=None, categories=None):
+                 on_delete=None, categories=None, open_url=None,
+                 fetch_image=None):
         super().__init__(parent, f"{row.get('upc', '')} — Product Details")
         self.row = dict(row)
         self.on_refresh = on_refresh
         self.on_save = on_save
         self.on_delete = on_delete
+        self.open_url = open_url
+        self.fetch_image = fetch_image
+        self.image_url = valid_image_url(row.get("image_url"))
+        self.thumbnail_label = None
+        self.thumbnail_pixmap = None
+        self._thumb_queue: queue.Queue = queue.Queue()
+        self._thumb_done = False
+        self._thumb_timer = QTimer(self)
+        self._thumb_timer.setInterval(30)
+        self._thumb_timer.timeout.connect(self._poll_thumbnail)
         self.categories = list(categories) if categories else list(idb.DEFAULT_CATEGORIES)
         self.confirm = self._default_confirm
         self.setMinimumSize(660, 620)
@@ -212,12 +254,27 @@ class ProductDetailsDialog(BaseDialog):
         if self.on_refresh is not None:
             self.refresh_btn = button("Re-lookup", self._do_refresh)
             btns.append(self.refresh_btn)
+        self.image_btn = button("Open product image", self._open_product_image,
+                                tooltip=self.image_url or "No valid image URL")
+        self.image_btn.setVisible(bool(self.image_url))
+        btns.append(self.image_btn)
+        self.gs1_btn = button("GS1 lookup ↗", self._open_gs1_lookup,
+                              tooltip="Open the GS1 Verified page for this UPC")
+        btns.append(self.gs1_btn)
         if self.on_delete is not None:
             self.delete_btn = button("Delete product", self._delete_clicked, "danger")
             btns.append(self.delete_btn)
         self.close_btn = button("Close", self.reject)
         btns.append(self.close_btn)
         outer.addLayout(button_row(*btns, stretch=True))
+
+        if self.image_url:
+            self.thumbnail_label = QLabel()
+            self.thumbnail_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.thumbnail_label.setVisible(False)
+            outer.addWidget(self.thumbnail_label)
+            if callable(self.fetch_image):
+                self._start_thumbnail_fetch()
 
         self.update_stock_warning()
         self.refresh_info()
@@ -428,6 +485,96 @@ class ProductDetailsDialog(BaseDialog):
         if self.on_refresh:
             self.on_refresh(self.row["upc"])
             self.accept()
+
+    def _invoke_open_url(self, url: str):
+        if callable(self.open_url):
+            try:
+                return self.open_url(url)
+            except Exception:
+                return None
+        return QDesktopServices.openUrl(QUrl(str(url)))
+
+    def _open_gs1_lookup(self):
+        url = idb.gs1_verified_url(self.row.get("upc") or "")
+        self._invoke_open_url(url)
+        return url
+
+    def _open_product_image(self):
+        if not self.image_url:
+            return None
+        self._invoke_open_url(self.image_url)
+        return self.image_url
+
+    # -- optional thumbnail (fetch_image is injectable; opt-in only) ----
+    def _start_thumbnail_fetch(self):
+        fetch = self.fetch_image
+        url = self.image_url
+
+        def worker():
+            try:
+                data = fetch(url)
+            except Exception:
+                data = None
+            self._thumb_queue.put(data)
+            self._thumb_queue.put(None)
+
+        self._thumb_done = False
+        self._thumb_timer.start()
+        threading.Thread(target=worker, daemon=True,
+                         name="details-thumbnail").start()
+
+    def _poll_thumbnail(self):
+        try:
+            while True:
+                data = self._thumb_queue.get_nowait()
+                if data is None:
+                    self._thumb_done = True
+                    continue
+                self._apply_thumbnail(data)
+        except queue.Empty:
+            pass
+        if self._thumb_done:
+            self._thumb_timer.stop()
+
+    def _apply_thumbnail(self, data) -> bool:
+        """Apply fetched bytes or a QPixmap to the thumbnail label."""
+        if data is None:
+            return False
+        if isinstance(data, QPixmap):
+            pm = data
+        else:
+            try:
+                raw = bytes(data)
+            except Exception:
+                return False
+            if not raw:
+                return False
+            pm = QPixmap()
+            if not pm.loadFromData(raw):
+                return False
+        if pm.isNull():
+            return False
+        scaled = pm.scaled(180, 180, Qt.AspectRatioMode.KeepAspectRatio,
+                           Qt.TransformationMode.SmoothTransformation)
+        if not scaled.isNull():
+            pm = scaled
+        self.thumbnail_pixmap = pm
+        if self.thumbnail_label is not None:
+            self.thumbnail_label.setPixmap(pm)
+            self.thumbnail_label.setVisible(True)
+        return True
+
+    def wait_for_thumbnail(self, timeout: float = 2.0):
+        """Deterministic helper for tests: poll until fetch completes."""
+        import time
+        deadline = time.monotonic() + float(timeout)
+        while time.monotonic() < deadline:
+            self._poll_thumbnail()
+            if self.thumbnail_pixmap is not None or self._thumb_done:
+                return self.thumbnail_pixmap
+            time.sleep(0.005)
+        self._poll_thumbnail()
+        return self.thumbnail_pixmap
 
     def _default_confirm(self, title: str, text: str) -> bool:
         res = QMessageBox.question(

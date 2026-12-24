@@ -1394,11 +1394,18 @@ class EnrichPreviewDialog(QDialog):
 # ---------------------------------------------------------------------------
 # Window helpers
 # ---------------------------------------------------------------------------
-def open_data_quality_dialog(app, parent=None) -> DataQualityDialog:
+def open_data_quality_dialog(app, parent=None, *, confirm=None, choose=None,
+                             notify=None, external_lookup=None,
+                             url_opener=None) -> DataQualityDialog:
     """Show (or reuse/raise) the non-modal data-quality report dialog."""
     existing = getattr(app, "_data_quality_dialog", None)
     if existing is not None:
         try:
+            if url_opener is not None:
+                try:
+                    existing.url_opener = url_opener
+                except Exception:
+                    pass
             existing.reload_report()
             existing.show()
             existing.raise_()
@@ -1411,7 +1418,9 @@ def open_data_quality_dialog(app, parent=None) -> DataQualityDialog:
     p = parent
     if p is None and isinstance(app, QWidget):
         p = app
-    dlg = DataQualityDialog(app, p)
+    dlg = DataQualityDialog(app, p, confirm=confirm, choose=choose,
+                            notify=notify, external_lookup=external_lookup,
+                            url_opener=url_opener)
     try:
         setattr(app, "_data_quality_dialog", dlg)
     except Exception:

@@ -590,6 +590,7 @@ class TestScanningAndLookup(QtInventoryCase):
         w = self.make_window(lookup_provider=provider)
         w.scan_entry.setText(UPC_A)
         w._manual_add()
+        w._process_lookup_queue_until_idle()
         self.assertEqual(calls, [UPC_A])
         row = w.db.get(UPC_A)
         self.assertEqual(row["title"], "Test Water 1 L")
@@ -639,6 +640,7 @@ class TestScanningAndLookup(QtInventoryCase):
         w = self.make_window(lookup_provider=provider)
         with mock.patch("socket.socket", side_effect=AssertionError("network used")):
             w.process_scan(UPC_B)
+            w._process_lookup_queue_until_idle()
         self.assertEqual(calls, [UPC_B])
         row = w.db.get(UPC_B)
         self.assertEqual(row["lookup_status"], "not_found")
@@ -658,6 +660,7 @@ class TestScanningAndLookup(QtInventoryCase):
         w2 = self.make_window(databases_dir=self.tmp / "db2")
         with mock.patch("socket.socket", side_effect=AssertionError("network used")):
             w2.process_scan(UPC_C)
+            w2._process_lookup_queue_until_idle()
         self.assertIn("offline lookup stub", w2.log_text())
         self.assertEqual(w2.db.get(UPC_C)["lookup_status"], "not_found")
 
@@ -684,8 +687,9 @@ class TestScanningAndLookup(QtInventoryCase):
         def provider(code):
             raise RuntimeError("provider exploded")
 
-        w = self.make_window(lookup_provider=provider)
+        w = self.make_window(lookup_provider=provider, lookup_retry_delay=0)
         w.process_scan(UPC_E)
+        w._process_lookup_queue_until_idle()
         row = w.db.get(UPC_E)
         self.assertEqual(row["lookup_status"], "not_found")
         self.assertEqual(row["quantity_on_hand"], 1)
@@ -1053,6 +1057,7 @@ class TestTableSearchSortAuditCatalog(QtInventoryCase):
         self.assertIn("audit catalog ignored", w.log_text())
         # new item: added, queued+looked up via provider, marked new
         w.process_scan(UPC_C)
+        w._process_lookup_queue_until_idle()
         self.assertEqual(calls, [UPC_C])
         row_c = w.db.get(UPC_C)
         self.assertEqual(row_c["title"], "Gamma New Item")
@@ -1543,7 +1548,7 @@ class TestUndoExportDataQualityStubs(QtInventoryCase):
         self.assertEqual(product["upc"], UPC_A)
         dlg.close()
 
-    def test_stubs_never_touch_network_and_offline_scan(self):
+    def test_tools_wired_no_stubs_and_offline_scan_no_network(self):
         network_calls = []
 
         def blocked(*args, **kwargs):
@@ -1551,28 +1556,32 @@ class TestUndoExportDataQualityStubs(QtInventoryCase):
             raise AssertionError("network access attempted")
 
         w = self.make_window()
+        self.assertEqual(w.stub_log, [])
+        self.assertFalse(hasattr(w, "_stub"))
+        expected_keys = {k for k, _t in STUB_TOOLS}
+        self.assertEqual(set(w.tool_actions), expected_keys)
+        self.assertEqual(set(w.menu_tool_actions), expected_keys)
+        for act in list(w.tool_actions.values()) + list(w.menu_tool_actions.values()):
+            self.assertNotIn("not wired", act.toolTip() or "")
+        self.assertEqual(w.copos_populate_btn.text(), "Populate from CoPOS…")
+        self.assertEqual(w.manage_cat_btn.text(), "Manage categories…")
+        self.assertTrue(w.copos_populate_btn.isEnabled())
+        self.assertTrue(w.manage_cat_btn.isEnabled())
+        # every tool action maps to a real handler callable
+        for key in expected_keys:
+            self.assertTrue(callable(w._tool_handler(key)), key)
+            self.assertFalse("not wired" in (w._tool_tooltip(key) or ""))
         with mock.patch("socket.socket", side_effect=blocked), \
                 mock.patch("urllib.request.urlopen", side_effect=blocked):
-            for key, title in STUB_TOOLS:
-                handler = getattr(w, {"price_batches": "stub_price_batches",
-                                      "category_changes": "stub_category_changes",
-                                      "copos_populate": "stub_copos_populate",
-                                      "manage_categories": "stub_manage_categories"}[key])
-                message = handler()
-                self.assertIn("not wired in PySide6 port yet", message)
-                self.assertIn(title, message)
-            self.assertEqual(w.stub_log, [k for k, _t in STUB_TOOLS])
-            self.assertEqual(network_calls, [])
-            # offline scanning / re-lookup also stays local
+            # offline scanning / re-lookup stays local (queued + drained)
             w.process_scan(UPC_A)
-            w.refresh_code(UPC_A)
+            w._process_lookup_queue_until_idle()
             self.assertEqual(w.db.get(UPC_A)["lookup_status"], "not_found")
+            w.refresh_code(UPC_A)
+            w._process_lookup_queue_until_idle()
             self.assertEqual(network_calls, [])
-        # workflow / sync are real features now (wired actions/buttons, no stub)
-        self.assertEqual(set(w.stub_actions), {k for k, _t in STUB_TOOLS})
-        for act in w.stub_actions.values():
-            self.assertIn("not wired in PySide6 port yet", act.toolTip())
-        self.assertIn("not wired in PySide6 port yet", w.log_text())
+            self.assertIn("no online match", w.log_text())
+            self.assertIn("GS1:", w.log_text())
         self.assertFalse(hasattr(w, "stub_workflow"))
         self.assertFalse(hasattr(w, "stub_sync_data"))
         self.assertTrue(w.workflow_btn.isEnabled())
@@ -1589,6 +1598,7 @@ class TestUndoExportDataQualityStubs(QtInventoryCase):
 
         w = self.make_window(lookup_provider=provider)
         w.process_scan(UPC_A)
+        w._process_lookup_queue_until_idle()
         self.assertTrue(w.set_category_for_code(UPC_A, "Milk"))
         dlg = w.build_details_dialog(UPC_A)
         dlg.set_field("title", "Updated Milk")
@@ -2010,6 +2020,7 @@ class TestWorkflowIntegration(QtInventoryCase):
         wm.refresh_list()
         wm.select_row(UPC_A)
         self.assertEqual(wm._refresh_selected(), 1)
+        wm._process_lookup_queue_until_idle()
         self.assertEqual(wm.db.get(UPC_A)["title"], "Refreshed Row")
         undo_dlg = wm._show_undo_history()
         self.assertIsNotNone(undo_dlg)
@@ -2062,7 +2073,8 @@ class TestWorkflowIntegration(QtInventoryCase):
         self.assertEqual(w.label, "Default")
         self.assertEqual(w.db_combo.currentText(), "Default")
         self.assertEqual(list(w.db_combo.itemText(i)
-                              for i in range(w.db_combo.count())), ["Default", "Dairy"])
+                              for i in range(w.db_combo.count())),
+                              ["All databases", "Default", "Dairy"])
         self.assertTrue(w.new_db_btn.isEnabled())
 
         sam = wf_identity("staff", "sam", "Sam Staff", restricted=True,
@@ -2075,7 +2087,8 @@ class TestWorkflowIntegration(QtInventoryCase):
         self.assertEqual(w._workflow_access_label(), "read")
         self.assertEqual(w.workflow_badge.text(), "Workflow: Sam Staff (Staff) · ")
         self.assertEqual(list(w.db_combo.itemText(i)
-                              for i in range(w.db_combo.count())), ["Dairy"])
+                              for i in range(w.db_combo.count())),
+                              ["All databases", "Dairy"])
         self.assertFalse(w.new_db_btn.isEnabled())
         self.assertFalse(w.scan_entry.isEnabled())
         self.assertFalse(w.live_btn.isEnabled())
@@ -2095,7 +2108,8 @@ class TestWorkflowIntegration(QtInventoryCase):
         self.assertTrue(w.new_db_btn.isEnabled())
         self.assertTrue(w.live_btn.isEnabled())
         self.assertEqual(list(w.db_combo.itemText(i)
-                              for i in range(w.db_combo.count())), ["Default", "Dairy"])
+                              for i in range(w.db_combo.count())),
+                              ["All databases", "Default", "Dairy"])
 
     def test_open_workflow_ui_passes_contract_and_reuses_window(self):
         ada = wf_identity("admin", "ada", "Ada Admin")
@@ -2120,9 +2134,10 @@ class TestWorkflowIntegration(QtInventoryCase):
             self.assertIs(kwargs["client"], fake_wf)
             self.assertEqual(kwargs["app_name"], "Barcode Inventory")
             self.assertEqual(kwargs["on_identity"], w._on_workflow_identity)
-            self.assertEqual(kwargs["on_open_price_batches"], w.stub_price_batches)
+            self.assertEqual(kwargs["on_open_price_batches"],
+                             w._open_price_batches_ui)
             self.assertEqual(kwargs["on_open_category_changes"],
-                             w.stub_category_changes)
+                             w._open_category_changes_ui)
             # visible existing window is raised/refreshed, not opened twice
             again = w._open_workflow_ui()
             self.assertIs(again, win)
@@ -2145,9 +2160,11 @@ class TestWorkflowIntegration(QtInventoryCase):
             callback(None)
             self.assertEqual(w.workflow_badge.text(), "")
             self.assertTrue(w.new_db_btn.isEnabled())
-        # callback hooks resolve to the remaining stub tools
-        self.assertIn("not wired", w.stub_price_batches())
-        self.assertIn("not wired", w.stub_category_changes())
+        # hooks are the real tool openers (not stubs); no 'not wired' advertising
+        self.assertTrue(callable(w._open_price_batches_ui))
+        self.assertTrue(callable(w._open_category_changes_ui))
+        for act in w.tool_actions.values():
+            self.assertNotIn("not wired", act.toolTip() or "")
 
     def test_cached_identity_restored_from_temp_state_file_without_network(self):
         state_path = self.tmp / "workflow-session.json"
@@ -2191,7 +2208,8 @@ class TestWorkflowIntegration(QtInventoryCase):
                              "Workflow: Sam Staff (Staff) · offline identity · ")
             self.assertFalse(w2.scan_entry.isEnabled())
             self.assertEqual(list(w2.db_combo.itemText(i)
-                                  for i in range(w2.db_combo.count())), ["Dairy"])
+                                  for i in range(w2.db_combo.count())),
+                             ["All databases", "Dairy"])
 
 
 # ── Sync Data dialog (wave 1) ─────────────────────────────────────────

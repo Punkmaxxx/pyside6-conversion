@@ -1,167 +1,143 @@
 # Parity report — PySide6 ports vs original Tk apps
 
-Verification run: 2026-12-22, offscreen (`QT_QPA_PLATFORM=offscreen`), Python
-3.14, PySide6 6.12.1, upstream repos untouched.
+Last verified: 2026-12-23, offscreen (`QT_QPA_PLATFORM=offscreen`), Python 3.14,
+PySide6 6.12.1, upstream repos clean/untouched.
 
 ## Method
 
 1. **Reuse, don't rewrite.** Each port imports the original pure-Python data /
-   business-logic modules from its sibling upstream repo (see
-   `docs/PORTING.md`) and replaces only the Tk UI. Logic regression coverage
-   therefore remains the existing upstream suites (inventory 171, spoilage 47,
-   copos-sim 42, copos-bridge 50+1 at the time of porting).
-2. **UI-outcome parity tests.** Port tests drive the real window/dialog methods
-   and compare results against direct upstream API calls: generated CoPOS files
-   byte-for-byte from `translator.export_files` (when no port-level overrides
-   are used), database rows after scan/tender/import/amend, CAS/rev fields,
-   stock-parity mirror fields, sort orders, validation messages, undo history.
-3. **Cross-app integration tests.** `tests/test_integration.py` runs isolated
-   subprocess scenarios (`tests/_helpers/port_ops.py`) chaining ports through
-   shared DB/files (inventory → bridge → CoPOS DB → simulator; inventory ⇄
-   spoilage stock parity + audit override + deep link), plus CLI `--help` and
-   upstream import checks.
-4. **No network, synthetic data only.** Temp SQLite fixtures with private
-   999-prefixed synthetic GTINs; placeholder invalid domains only; zero network
-   calls (inventory default offline; `--online` opt-in).
+   logic modules from its sibling upstream repo and replaces only the Tk UI, so
+   the upstream suites (inventory 171, spoilage 47, copos-sim 42, copos-bridge
+   50+1) remain the logic regression guard.
+2. **UI-outcome parity tests.** Port tests drive real window/dialog methods and
+   compare against direct upstream API calls: generated CoPOS files byte-for-byte
+   (when no port-level overrides), DB rows after scans/tenders/imports/amends,
+   CAS/rev, stock-parity fields, sort orders, validation/undo history, workflow
+   payloads via fake `WorkflowClient`/cloud functions.
+3. **Cross-app integration.** `tests/test_integration.py` runs isolated
+   subprocess scenarios (`tests/_helpers/port_ops.py`): inventory → bridge
+   export/amend → CoPOS DB → simulator ring/tender; inventory ⇄ spoilage stock
+   parity → dated stock → audit override → deep link; CLI `--help`; upstream
+   imports.
+4. **No network, synthetic data only.** Temp SQLite fixtures with 999-prefixed
+   synthetic GTINs; placeholder invalid domains; injectable providers/fetchers/
+   clients in tests; default app mode is offline.
 
 ## Test totals
 
-| Suite | Command (from repo root) | Result |
+| Suite | Discover target | Result |
 |---|---|---|
-| `suiteqt` framework | `.venv/bin/python -m unittest discover -s tests -p 'test_suiteqt.py'` | 18/18 OK |
-| Integration | `.venv/bin/python -m unittest discover -s tests -p 'test_integration.py'` | 4/4 OK |
-| Spoilage port | `... discover -s apps/spoilage/tests` | 21/21 OK |
-| Inventory port | `... discover -s apps/inventory/tests` | 28/28 OK |
-| CoPOS simulator port | `... discover -s apps/copos_sim/tests` | 26/26 OK |
-| CoPOS bridge port | `... discover -s apps/copos_bridge/tests` | 26/26 OK |
-| **Total** | `./scripts/run_tests.sh` | **123/123 OK** |
+| SuiteQt framework | `tests -p test_suiteqt.py` | 18/18 OK |
+| Shared workflow UI | `tests -p test_workflow_ui.py` | 14/14 OK |
+| Integration | `tests -p test_integration.py` | 4/4 OK |
+| Spoilage port | `apps/spoilage/tests` | 42/42 OK |
+| Inventory port | `apps/inventory/tests` | 161/161 OK |
+| CoPOS simulator port | `apps/copos_sim/tests` | 33/33 OK |
+| CoPOS bridge port | `apps/copos_bridge/tests` | 34/34 OK |
+| **Total** | `./scripts/run_tests.sh` | **306/306 OK** |
 
-All four upstream repos showed a clean/unchanged `git status` after test and
-integration runs (no modifications, no commits made there).
+Inventory test breakdown: 49 core app + 20 workflow_tools + 18
+copos_populate_qt + 16 category_manage + 20 dq_ui + 38 parity_wave.
 
-## Spoilage Tracker (`apps/spoilage`, 21 tests)
+## Spoilage Tracker (`apps/spoilage`, 42 tests) — parity complete
 
-**Implemented (parity verified):** 11-column merged listing model (shelf +
-backstock lots grouped by `(upc, expiration_date)`, `S n · B n`, remaining
-units, expiry tints, thrown-away strikeouts), live stats/red-flag banner,
-search/sort/reference-DB filter, delivery check-in + edit dialog (date/units/
-location/stock hint validation), throw-away dialog with bounds, admin audit
-stock dialog, inventory-check wizard (location → total → date lots → confirm
-dialog; zero-count; back/cancel; deep-link prefill; error paths), entry details
-(lots, per-lot edit/throw/delete, shared group note), undo history (multi-select
-undo against real store), expiring report + copy, CSV/JSON export, delete
-confirmation, keyboard-wedge scan burst handling (`suiteqt.ScannerBurstFilter`),
-stock parity mirror onto Barcode Inventory DBs via upstream `inventory_parity`
-on every change, deep-link CLI (`--inventory-check`), report-email recipients &
-schedule dialog persisting to an injectable local `spoilage-mail.json`, Send
-email worker (`spoilage_mail.send_report_email` via `suiteqt.workers`,
-injected sender in tests; clear log when SMTP config incomplete), Sync now
-worker (`spoilage_sync.cloud_sync_now` + `sync_now`, injected fakes in tests;
-clear log when unconfigured; no network in tests).
+Implemented & verified: merged shelf/backstock listing model/expiry colours/
+stats/red flags/search/sort/reference filter; delivery check-in/edit dialog;
+throw-away dialog/bounds; admin audit stock; inventory-check wizard (locations/
+totals/date lots/confirm, zero-count, prefill, back/cancel); entry details
+(lots/per-lot actions/shared note); undo history; expiring report/copy; CSV/
+JSON export; delete confirms; keyboard-wedge scan burst handling; stock parity
+mirror on every change; deep-link CLI (`--inventory-check`) with role guard;
+recipients dialog with local config + cloud schedule prefill/save/failure; send
+email worker (cloud effective recipients, mark-sent, meta, incomplete-SMTP log);
+Sync now worker (cloud/github/pull/auto triggers, dirty handling, conflict
+detail, failure suppression, final shutdown sync); workflow client/identity
+restore/permissions/role defaults/badge/source filtering/guards on every write
+entry point; shared Workflow window hook/refresh; 15s background tick scheduled
+email + auto/pull sync; config-state startup logs; closeEvent shutdown sync.
+Residual: none functional beyond the port's injectable/local config defaults
+(documented in `apps/spoilage/README.md`).
 
-**Gaps (documented in app README):** Workflow client/roles/inbox/permissions
-(stubbed button), automatic background tick for scheduled email + periodic
-auto-sync (manual triggers implemented), cloud-schedule sync inside the
-recipients dialog. Desktop data layer remains upstream's.
+## Barcode Inventory (`apps/inventory`, 161 tests)
 
-## Barcode Inventory (`apps/inventory`, 28 tests)
+Implemented & verified: registry/database dropdown/New + Edit databases dialog
+(reorder/copy/rename/clear/delete, Default protected); **All databases**
+read-only view (combined workflow-allowed rows, Database column, search/sort/
+stats/title, blocked mutations + exact log guards, disabled controls, all-row
+export, exit/switch); scan flow + `ScannerBurstFilter` + provider injectable
+(offline default; `--online` opt-in) + **background per-DB lookup queue**
+(persisted `pending_lookups`, startup resume/cleanup, dedupe, FIFO worker +
+retry up to 3, cross-DB result apply with `[Label]` prefix, queue status label
+single/multi/live/all-view, delete/clear/rename database cancellation);
+product details (fields, stock-split warning, CAS base_fields save, **GS1
+lookup + valid-image-URL button + optional injectable thumbnail**), manual add,
+delete/discontinued, undo history, Audit catalog marks/anomalies, 3-stage Audit
+inventory override (spoilage `spoilage_bridge` dated stock + deep link/args),
+price batches window, category changes window, CoPOS populate dialog (+ pure
+helper parity), manage categories (usage counts, rename across DBs, delete
+guards, dialog), full data-quality UI (duplicates/keeper fill/move/remove,
+missing fields, GS1, cross-aisle + injected-external enrichment previews,
+recheck never overwrites), export CSV/JSON, workflow UI/permissions/badge/
+guards, Sync Data dialog (4 modes/config/worker/wipe confirm/logs/reopen), Live
+Mode (`LiveInventoryDB`, conflict dialog keep/force/retry, mirror registry,
+polling refresh, exit restore).
 
-**Implemented (parity verified):** labeled database registry + database
-dropdown/New database/Edit databases dialog (reorder, copy, rename, clear,
-delete; Default protected), scanning + `ScannerBurstFilter`, injectable lookup
-provider (offline `not_found` default; `--online` opt-in upstream chain),
-existing-product increment, not-found tag/highlight semantics, manual add,
-9-column sortable/filterable table (amber `.level-notfound` tint hidden when
-`manually_populated=1`, discontinued prefix/flag retention), selection actions
-(category quick edit, discontinued toggle, undo history with selective undo),
-product details dialog (full fields, stock split warning, JSON/numeric
-validation, changed-only save with CAS `base_fields`, delete confirm), export
-CSV (`csv_safe`)/JSON, Audit catalog (green new/orange missing marks +
-anomalies popup/reset), Audit inventory 3-stage override dialog (entry →
-confirm → spoilage prompt) reading spoilage dated stock from
-`spoilage_bridge` against a configured temp `spoilage.db`, writing override
-stock + parity fields, Spoilage-check deep-link/args builder (placeholder
-base, pluggable open callback, no external launch in tests), Data quality
-dialog (`analyze_products`, cross-aisle non-overwriting fill, jump to product),
-CLI flags, parity round-trip with upstream `InventoryDB`.
+Remaining gaps for handoff:
+- **CloudAgent local-mode background sync/outbox/exit merge** not wired (manual
+  Sync Data + Live Mode done; category/move/cloud enqueue hooks guarded).
+- Upstream toolbar **"Move to:" bulk move** and **inline table category cell
+  editor** not ported.
+- Online lookup and image fetching are opt-in (`--online` / injected
+  provider/`fetch_image`); offline default.
+- DQ apply path uses existing `app.apply_data_quality_proposals`; adopting
+  `dq_ui.apply_proposals_fallback` cloud-enqueue parity may accompany CloudAgent
+  wiring. See `apps/inventory/README.md`.
 
-**Clearly-labelled stubs (logged, tooltip "not wired in PySide6 port yet",
-zero network):** Price batches…, Category changes…, Workflow…, Sync Data…,
-Populate from CoPOS…, Manage categories… rename/remove (Add category is
-functional). **Other gaps:** no background lookup-queue worker, no
-image/GS1 links, no all-databases combined view, no cloud/live workflow,
-data-quality online enrichment and duplicate removal not ported. See
-`apps/inventory/README.md`.
+## CoPOS Simulator (`apps/copos_sim`, 33 tests) — audit complete
 
-## CoPOS Simulator (`apps/copos_sim`, 26 tests)
+Parity audit vs `sim_app.py` completed: menu/command/alias resolution, register
+flows/tenders/returns/void/price check, items CRUD/search/sort/merge (double
+click), categories/locations/inventory/pricing/reports/import/export/backup/
+counts/replace-text/constants/calculator/help, read-only app source refusal on
+all writes; fixed choice-bar persistence, recursive layout disposal, report
+From/Thru parity, clickable 4.7 route (removed numeric dispatch), price-editor
+state, backup default name, double-click handlers. Deliberate deviations are
+documented in `apps/copos_sim/README.md` (native dialogs exercised via methods,
+port-only register price-override input, CLI defaults/validation, re-render of
+merge categories). Upstream out-of-scope menus remain out of scope; register
+does not decrement QOH (upstream behaviour).
 
-**Implemented (parity verified):** blue terminal look (palette/QSS,
-header/menu/command prompt/choice bar, store label), source bar switching
-`copos` read/write ⇄ `app` read-only (writes refused across every path, tested),
-numbered menus + numeric command dispatch/aliases + clickable lines + Back/Esc
-navigation + scope pages for out-of-scope menu areas, register (qty, optional
-price override, preview/totals with upstream tax/member/discount/sale-window
-behaviour, ring, clear, cash/card tender, return, void last, price check),
-items list/search/heading sort + 25-field editor (create/update/PLU/Save &
-Continue) + delete/merge, categories CRUD/merge, locations, inventory counts/
-export, pricing 8.1/8.2 calculations/save, reports (8 kinds + dates),
-import/export/counts/replace-text/constants/backup/calculator/help flows.
-DB parity asserted against direct `CoPOSSim` calls.
+## CoPOS Bridge (`apps/copos_bridge`, 34 tests) — audit complete
 
-**Gaps (documented):** interactive `QFileDialog`/`QMessageBox` flows are
-covered via testable service methods rather than native dialogs; Tk F-key hints
-are labels/buttons only; upstream out-of-scope areas remain out of scope
-(2 Receivables/IOU, 5 Special Orders, 7 Membership, CoSAT, timekeeping, EBT,
-security, labels/tags; register does not decrement QOH — upstream behaviour).
-Main menus clear the previous `You Can:` bar; report Generate buttons honor
-From/Thru entries; 4.7 Units of Sale reachable by command.
-
-## CoPOS Bridge (`apps/copos_bridge`, 26 tests)
-
-**Implemented (parity verified):** three-tab UI; Export → CoPOS with DB-file/
-folder/sim-DB source + reload, scope checkboxes synced across tabs, summary,
-category mapping table + dialog + auto-map/reset, optional vendor/cost/price
-override layer (upstream byte-identical when unused), converted preview,
-prefix/output folder, ITMCAT/ITEMS###/IPTMP### + manifest generation and ZIP,
-add files to import; Import ← CoPOS with add/remove/clear + kind detection and
-rejection, field presets (all/vendors/costs/prices), preview plan (matched/new/
-conflicts/dupes) + apply with `BridgeStore`/`BackupLedger` backups + overwrite/
-qty/create-new guards + counts compare/apply; Amend CoPOS DB with target/file
-pickers, field groups (stock off by default), allow-new, ack gate, preview
-parity, apply with automatic backup + ledger audit, Backups dialog (list/
-restore by selection or id/delete/prune keep-20); graceful degradation when
-optional upstream local-WIP `copos_amend.py` is absent; CLI flags + safe demo
-copies via SQLite backup; zero network calls; preview no-write guards.
-
-**Gaps (documented):** no cloud/Worker web path (desktop-local), no screenshot/
-Tk-theme parity work, optional amend module disables its tab if missing, XLSX
-import wired via upstream parser but not exercised by a synthetic workbook test.
+Parity audit vs `bridge_app.py` completed: Export → CoPOS (source pickers/scope/
+mapping table+dialog/auto-map/reset/overrides/preview/prefix/output/ITMCAT/
+ITEMS###/IPTMP###/manifest/ZIP/add-to-import), Import ← CoPOS (add/remove/clear,
+kind detection + rejections, field presets, preview/apply with
+`BridgeStore`/`BackupLedger` backups, overwrite/qty/new guards, counts compare/
+apply, **XLSX workbook parse/preview/apply with synthetic workbook test**),
+Amend CoPOS DB (preview/ack/apply/backups dialog restore/delete/prune, graceful
+disable if `copos_amend` absent), double-click mapping dialog, patched
+file-dialog flows, CLI aliases. Residual: no cloud/Worker path (desktop-local),
+upstream WIP `copos_amend.py` dependency, port-level mapping vendor/cost/price
+overrides (ignored by upstream when unset → byte parity).
 
 ## Integration tests (`tests/test_integration.py`, 4 tests)
 
-- **`InventoryToCoPOSChainTests`**: inventory port `create_database` +
-  `manual_add_product` → bridge export (mapping edit, manifest, files exist,
-  product present, summary counts) → bridge amend preview/apply (new item,
-  backup, DB row has description + SRP 3.49 from inventory) → simulator port
-  shows item, rings it, tenders cash, sale total equals SRP.
-- **`SpoilageInventoryParityTests`**: inventory product → spoilage port logs
-  shelf 5 + backstock 2 lots and calls the same parity mirror as delivery
-  dialogs → inventory DB shows shelf 5/back 2/total 7 → inventory port reads
-  dated spoilage stock (5/2/7, 2 lots) → Audit inventory override to 9 (shelf 7
-  / back 2) → "Spoilage check needed" prompt + deep-link URL & desktop args.
-- **`UpstreamSourceTests`**: all four upstream data layers resolve/import via
-  `suiteqt.upstream`; each port's `app.py --help` exits 0 with usage.
+- **InventoryToCoPOSChainTests**: inventory `create_database` +
+  `manual_add_product` → bridge export (mapping edit, manifest/files, product
+  present, summary) → bridge amend preview/apply (new item + backup, DB row
+  description/SRP 3.49 from inventory) → simulator lists, rings, tenders cash,
+  sale total = SRP.
+- **SpoilageInventoryParityTests**: inventory product → spoilage logs shelf 5 +
+  backstock 2 lots via delivery parity mirror → inventory DB 5/2/7 → inventory
+  reads dated spoilage stock (5/2/7, 2 lots) → audit override 9 (shelf 7 /
+  back 2) → spoilage prompt + deep link & desktop args.
+- **UpstreamSourceTests**: all upstream data layers resolve/import via
+  `suiteqt.upstream`; each port `--help` exits 0 with usage.
 
 ## How to re-run
 
 ```bash
 cd pyside6-conversion
-./scripts/run_tests.sh          # all 123 tests, offscreen
-```
-
-Manual spot checks (synthetic data only):
-
-```bash
-QT_QPA_PLATFORM=offscreen .venv/bin/python tests/_helpers/port_ops.py inventory_setup /tmp/chain
-# then bridge_export_amend, copos_sim_check / spoil_inventory_setup, inventory_verify_and_override
+./scripts/run_tests.sh          # all 306 tests, offscreen
 ```
