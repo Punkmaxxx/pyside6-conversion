@@ -73,7 +73,10 @@ Upstream repos are found as siblings of this folder; override with env
 
 ## What exists
 
-- **`suiteqt/`** — shared layer: light macOS `theme`, generic `models`
+- **`suiteqt/`** — shared layer: light macOS `theme` (follows GNOME font family
+  + point size + `text-scaling-factor` via `gsettings`; env overrides
+  `SUITEQT_UI_FONT`, `SUITEQT_MONO_FONT`, `SUITEQT_FONT_PT`,
+  `SUITEQT_FONT_SCALE`), generic `models`
   (`Column`/`ListTableModel`/sort helpers), `widgets` (`ActivityLog`, KPI cards,
   status-pill delegate), `scan` (`ScannerBurstFilter`), `dialogs`
   (`BaseDialog`, `PromptDialog`, `TextReportDialog`), `workers`

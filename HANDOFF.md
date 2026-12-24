@@ -1,11 +1,15 @@
 # Handoff — PySide6 conversion repo
 
 State as of 2026-12-24 (parity gaps closed; 319 tests green; port-back and
-monorepo sync landed; packaging pending).
+monorepo sync landed; Linux `.deb` 0.2.0 packaging landed; Windows deferred;
+desktop typography now follows GNOME font family/point size/text-scaling).
 
 ## What is done
 
-- `suiteqt/` shared PySide6 framework: theme, models, widgets, scan burst
+- `suiteqt/` shared PySide6 framework: theme (system font/scaling aware:
+  reads GNOME `gsettings` font-name/text-scaling-factor, env overrides
+  `SUITEQT_UI_FONT`/`SUITEQT_MONO_FONT`/`SUITEQT_FONT_PT`/`SUITEQT_FONT_SCALE`),
+  models, widgets, scan burst
   filter, dialogs, QThread workers, full workflow UI (login/inbox/tasks/
   activity/users/access log), upstream repo loader.
 - Four ports under `apps/` reuse upstream data modules read-only (never modify
