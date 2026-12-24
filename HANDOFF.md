@@ -1,6 +1,6 @@
 # Handoff — PySide6 conversion repo
 
-State as of 2026-12-24 (parity gaps closed; 335 tests green; port-back and
+State as of 2026-12-24 (parity gaps closed; 336 tests green; port-back and
 monorepo sync landed; Linux `.deb` 0.2.0 packaging landed; Windows deferred;
 desktop typography now follows GNOME font family/point size/text-scaling).
 
@@ -32,7 +32,7 @@ desktop typography now follows GNOME font family/point size/text-scaling).
     enqueue), workflow, Sync Data, Live Mode, local-mode CloudAgent event/status/
     refresh wiring + exit merge.
   - `apps/copos_sim/` — 35 tests; parity audit complete (blue terminal UI).
-  - `apps/copos_bridge/` — 36 tests; parity audit complete incl. XLSX test.
+  - `apps/copos_bridge/` — 37 tests; parity audit complete incl. XLSX test + click-sort tables + atomic Amend status.
 - `tests/` — 40 tests: suite framework (22), shared workflow UI (14),
   cross-app integration (4 via `tests/_helpers/port_ops.py`).
 - Docs: `README.md`, `docs/PORTING.md` (merge-back/packaging plan),
@@ -42,8 +42,8 @@ desktop typography now follows GNOME font family/point size/text-scaling).
 
 - Latest UI parity wave commits: `barcode-inventory` `0d661f1`,
   `spoilage-tracker` `9440a94`, `copos-sim` `dfb4d34`, `copos-bridge`
-  `991c871`; suites **172 + 179 + 40**, **58 + 45 + 40**, **42 + 35 + 40**,
-  **56 + 36 + 40**. Monorepos synced: `grocerystack` `d08f1a2`,
+  `ec88fea`; suites **172 + 179 + 40**, **58 + 45 + 40**, **42 + 35 + 40**,
+  **56 + 37 + 40**. Monorepos synced: `grocerystack` `bc79d73`,
   `groceryslim` `ee2e215`.
 - Earlier port-back commits: `barcode-inventory` `a5abe55` (`inventory_qt/`) +
   `suiteqt/` + path env overrides, suites **172 data/Tk + 174 Qt + 36 suiteqt**;

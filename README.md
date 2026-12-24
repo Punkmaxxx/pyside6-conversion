@@ -16,10 +16,10 @@ monorepos (2026-12-24). Staging remains the reference/regression baseline.
 | Spoilage Tracker | `apps/spoilage/` | `../spoilage-tracker` (`spoilage_db`, `inventory_parity`, `spoilage_mail`, `spoilage_sync`, `workflow_client`) | **45/45** |
 | Barcode Inventory scanner | `apps/inventory/` | `../barcode-inventory` (`inventory_db`, `data_quality`, `spoilage_bridge`, `workflow_client`, `cloud_sync`, `cloud_agent`) | **179/179** |
 | CoPOS terminal simulator | `apps/copos_sim/` | `../copos-sim` (`copos_sim_db`, `copos_sources`) | **35/35** |
-| CoPOS file bridge | `apps/copos_bridge/` | `../copos-bridge` (`translator`, `normalize`, `copos_formats`, `store`, `backups`, optional `copos_amend`) | **36/36** |
+| CoPOS file bridge | `apps/copos_bridge/` | `../copos-bridge` (`translator`, `normalize`, `copos_formats`, `store`, `backups`, optional `copos_amend`) | **37/37** |
 | Shared framework + workflow UI | `suiteqt/` → `tests/` | — | **32/32** (18 framework + 14 workflow UI) |
 | Cross-app integration | `tests/test_integration.py` | all four ports chained end-to-end | **4/4** |
-| **Total** | | | **335/335 passing** |
+| **Total** | | | **336/336 passing** |
 
 Every suite runs headless (`QT_QPA_PLATFORM=offscreen`) against synthetic temp
 SQLite fixtures — no real store data, no network calls, no secrets. The
@@ -35,9 +35,9 @@ default to Qt while keeping `--legacy-tk` / `GROCERY_UI=tk` for one release:
 | `barcode-inventory` | `inventory_qt/` | `0d661f1` | 172 + 179 + 40 |
 | `spoilage-tracker` | `spoilage_qt/` | `9440a94` | 58 + 45 + 40 |
 | `copos-sim` | `copos_sim_qt/` | `dfb4d34` | 42 + 35 + 40 |
-| `copos-bridge` | `copos_bridge_qt/` | `991c871` | 56 + 36 + 40 |
+| `copos-bridge` | `copos_bridge_qt/` | `ec88fea` | 56 + 37 + 40 |
 
-Monorepos synced and audited: `grocerystack` `d08f1a2` (all four apps, all Qt
+Monorepos synced and audited: `grocerystack` `bc79d73` (all four apps, all Qt
 suites plus web 112/112); `groceryslim` `ee2e215` (POS-free: CoPOS populate
 excluded, POS-free overrides under `slim-overrides/`, inventory 159 + 39,
 spoilage 58 + 42 + 35, slim web 86/86; packaging 13 + 10 tests). Upstream
@@ -61,7 +61,7 @@ cd pyside6-conversion
 ./run.sh copos-sim              # blue-screen terminal simulator (use --demo to seed)
 ./run.sh copos-bridge           # Export → CoPOS / Import ← CoPOS / Amend CoPOS DB tabs
 
-./scripts/run_tests.sh          # all 335 tests offscreen
+./scripts/run_tests.sh          # all 336 tests offscreen
 ```
 
 Each app accepts `--help` for DB/path flags. The shared venv `.venv/` (Python
