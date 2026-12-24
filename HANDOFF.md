@@ -29,11 +29,12 @@ monorepo sync landed; packaging pending).
 
 ## Port-back landed (2026-12-24)
 
-- Upstream commits: `barcode-inventory` `69294bb` (`inventory_qt/`) +
-  `suiteqt/`, suites **171 data/Tk + 174 Qt + 36 suiteqt**; `spoilage-tracker`
-  `82aa5cc` (`spoilage_qt/`) + `suiteqt/`, **57 + 42 + 36**; `copos-sim`
-  `c76f830` (`copos_sim_qt/`) + `suiteqt/`, **42 + 33 + 36**; `copos-bridge`
-  `0b8e231` (`copos_bridge_qt/`) + `suiteqt/`, **56 + 34 + 36**.
+- Upstream commits: `barcode-inventory` `a5abe55` (`inventory_qt/`) +
+  `suiteqt/` + path env overrides, suites **172 data/Tk + 174 Qt + 36 suiteqt**;
+  `spoilage-tracker` `ca21c4c` (`spoilage_qt/`) + `suiteqt/` + path env
+  overrides, **58 + 42 + 36**; `copos-sim` `c76f830` (`copos_sim_qt/`) +
+  `suiteqt/`, **42 + 33 + 36**; `copos-bridge` `0b8e231` (`copos_bridge_qt/`) +
+  `suiteqt/`, **56 + 34 + 36**.
 - Launchers `scanner_app.py` / `spoilage_app.py` / `sim_app.py` /
   `bridge_app.py` dispatch to the Qt `main()` by default, keep every existing
   CLI flag/default, and retain the Tk UI via `--legacy-tk` or
@@ -41,21 +42,27 @@ monorepo sync landed; packaging pending).
   Repo defaults point at each repo's own `databases/`, config JSONs, `data/`
   and sibling repos (via `suiteqt.upstream`).
 - Upstream data/logic modules are untouched.
-- Monorepos synced and audited: `grocerystack` `e3d0df0` (all apps + web
-  112/112); `groceryslim` `d259f8c` (POS-free: desktop CoPOS populate dialog +
+- Monorepos synced and audited: `grocerystack` `0af6a4e` (all apps + web
+  112/112); `groceryslim` `49257b1` (POS-free: desktop CoPOS populate dialog +
   test excluded by name, POS-free overrides under `slim-overrides/` and
-  refreshed CoPOS-free README resolutions; inventory 168 + 154 + 35, spoilage
-  57 + 42 + 35, slim web 86/86).
+  refreshed CoPOS-free README resolutions; inventory 169 + 154 + 35, spoilage
+  58 + 42 + 35, slim web 86/86).
+- Linux packaging landed in `groceryslim` `49257b1` (`.deb` 0.2.0):
+  read-only app code under `/opt/groceryslim/apps`, per-user data root
+  (`databases/`, `data/`, `config/`, `backups/`, `logs/`) with backed-up Tk-era
+  migration, PySide6 `python3-pyside6.qtwidgets` dependency + xcb/EGL libs,
+  `groceryslim-setup --wizard/--diagnostics/--non-interactive --answers FILE`;
+  packaging tests **13 launcher/setup + 10 wizard**. Built `.deb` extracted and
+  smoke-tested (wrappers, Qt `--help`, spoilage offscreen shot, non-interactive
+  fresh + demo setup, diagnostics). Windows packaging intentionally deferred
+  until after feature development.
 
 ## Remaining for finalization / merge
 
-1. Packaging: Ubuntu `.deb` PySide6 runtime (distro packages or vendored
-   `PySide6-Essentials` + xcb/EGL libs) + `/opt` read-only code / XDG data-root
-   split + `groceryslim-setup --wizard/--diagnostics/--non-interactive`;
-   Windows PyInstaller onedir multi-EXE + per-user Inno Setup + Windows CI
-   (follow `docs/PORTING.md`).
-2. Retire the Tk escape hatch and Tk UI modules after field sign-off.
-3. Optional polish: online lookup/image fetch stay opt-in by design.
+1. Retire the Tk escape hatch and Tk UI modules after field sign-off.
+2. Optional polish: online lookup/image fetch stay opt-in by design; update
+   packaging screenshots (capture script still captures legacy Tk windows).
+3. Windows port/packaging deferred until the suite's feature work is finished.
 
 ## Rules
 

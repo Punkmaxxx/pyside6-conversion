@@ -53,15 +53,17 @@ repos next to the untouched data modules, each with a byte-identical vendored
 `suiteqt/` (including `suiteqt/tests/`), and the launchers (`scanner_app.py`,
 `spoilage_app.py`, `sim_app.py`, `bridge_app.py`) default to Qt with the
 `--legacy-tk` / `GROCERY_UI=tk` escape hatch for one release. Upstream commits:
-`barcode-inventory` `69294bb`, `spoilage-tracker` `82aa5cc`, `copos-sim`
+`barcode-inventory` `a5abe55` (port `69294bb` + env overrides),
+`spoilage-tracker` `ca21c4c` (port `82aa5cc` + env overrides), `copos-sim`
 `c76f830`, `copos-bridge` `0b8e231`. Monorepos synced/audited: `grocerystack`
-`e3d0df0`; `groceryslim` `d259f8c` (POS-free: CoPOS populate dialog/test
+`0af6a4e`; `groceryslim` `49257b1` (POS-free: CoPOS populate dialog/test
 excluded by name, POS-free overrides in `slim-overrides/`, refreshed CoPOS-free
-README resolutions). Upstream test totals: inventory 171 data/Tk + 174 Qt + 36
-suiteqt, spoilage 57 + 42 + 36, copos-sim 42 + 33 + 36, copos-bridge 56 + 34 +
-36; stack web 112/112; slim inventory 168 + 154 + 35, spoilage 57 + 42 + 35,
-slim web 86/86. Remaining: packaging (Ubuntu `.deb` PySide6 runtime/data-root
-split + first-run wizard, Windows onedir + Inno Setup CI), then retire Tk.
+README resolutions, `.deb` 0.2.0 packaging). Upstream test totals: inventory
+172 data/Tk + 174 Qt + 36 suiteqt, spoilage 58 + 42 + 36, copos-sim 42 + 33 +
+36, copos-bridge 56 + 34 + 36; stack web 112/112; slim inventory 169 + 154 +
+35, spoilage 58 + 42 + 35, slim web 86/86; packaging 13 + 10. Remaining:
+retire Tk after field sign-off; optional screenshots refresh; Windows
+port/packaging deferred until feature work is complete.
 
 ## Integration path (when originals convert to PySide6)
 

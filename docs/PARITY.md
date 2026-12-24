@@ -104,10 +104,13 @@ Remaining gaps for handoff:
 
 **Ported (2026-12-24):** all parity gaps above (cloud-agent wiring, Move to
 bulk/inline category editor, price batches, category changes, DQ cloud enqueue,
-etc.) are closed in staging and landed in `barcode-inventory` (`69294bb`),
-`spoilage-tracker` (`82aa5cc`), `copos-sim` (`c76f830`) and `copos-bridge`
-(`0b8e231`), then synced to `grocerystack` `e3d0df0` and `groceryslim`
-`d259f8c`. Remaining work is packaging (see `docs/PORTING.md`).
+etc.) are closed in staging and landed in `barcode-inventory` (`a5abe55`, port
+`69294bb` + env path overrides), `spoilage-tracker` (`ca21c4c`, port `82aa5cc` +
+env path overrides), `copos-sim` (`c76f830`), `copos-bridge` (`0b8e231`), then
+synced to `grocerystack` `0af6a4e` and `groceryslim` `49257b1` (including the
+`.deb` 0.2.0 Linux packaging and 23 packaging tests). Remaining: Tk retirement
+after field sign-off; Windows port/packaging deferred until feature work is
+complete.
 
 ## CoPOS Simulator (`apps/copos_sim`, 33 tests) — audit complete
 
