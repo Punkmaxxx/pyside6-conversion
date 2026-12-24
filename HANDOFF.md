@@ -26,7 +26,7 @@ State as of 2026-12-23 (after parity wave 2b, 306 tests green).
 ## Verify
 
 ```bash
-cd /home/zoat/Public/sandbox/pyside6-conversion
+cd pyside6-conversion
 ./scripts/run_tests.sh        # 306 tests, offscreen, no network
 # GUI smoke:
 ./run.sh spoilage   # or inventory / copos-sim / copos-bridge
