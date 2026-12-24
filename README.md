@@ -13,13 +13,13 @@ monorepos (2026-12-24). Staging remains the reference/regression baseline.
 
 | App | Port | Upstream data layer (read-only) | Tests |
 |---|---|---|---|
-| Spoilage Tracker | `apps/spoilage/` | `../spoilage-tracker` (`spoilage_db`, `inventory_parity`, `spoilage_mail`, `spoilage_sync`, `workflow_client`) | **49/49** |
-| Barcode Inventory scanner | `apps/inventory/` | `../barcode-inventory` (`inventory_db`, `data_quality`, `spoilage_bridge`, `workflow_client`, `cloud_sync`, `cloud_agent`) | **183/183** |
+| Spoilage Tracker | `apps/spoilage/` | `../spoilage-tracker` (`spoilage_db`, `inventory_parity`, `spoilage_mail`, `spoilage_sync`, `workflow_client`) | **52/52** |
+| Barcode Inventory scanner | `apps/inventory/` | `../barcode-inventory` (`inventory_db`, `data_quality`, `spoilage_bridge`, `workflow_client`, `cloud_sync`, `cloud_agent`) | **186/186** |
 | CoPOS terminal simulator | `apps/copos_sim/` | `../copos-sim` (`copos_sim_db`, `copos_sources`) | **39/39** |
-| CoPOS file bridge | `apps/copos_bridge/` | `../copos-bridge` (`translator`, `normalize`, `copos_formats`, `store`, `backups`, optional `copos_amend`) | **37/37** |
-| Shared framework + workflow UI | `suiteqt/` → `tests/` | — | **41/41** (27 framework + 14 workflow UI) |
+| CoPOS file bridge | `apps/copos_bridge/` | `../copos-bridge` (`translator`, `normalize`, `copos_formats`, `store`, `backups`, optional `copos_amend`) | **39/39** |
+| Shared framework + workflow UI | `suiteqt/` → `tests/` | — | **47/47** (33 framework + 14 workflow UI) |
 | Cross-app integration | `tests/test_integration.py` | all four ports chained end-to-end | **4/4** |
-| **Total** | | | **353/353 passing** |
+| **Total** | | | **367/367 passing** |
 
 Every suite runs headless (`QT_QPA_PLATFORM=offscreen`) against synthetic temp
 SQLite fixtures — no real store data, no network calls, no secrets. The
@@ -32,10 +32,20 @@ default to Qt while keeping `--legacy-tk` / `GROCERY_UI=tk` for one release:
 
 | Repo | Port package | Commit | Suites (data/Tk + Qt + suiteqt) |
 |---|---|---|---|
-| `barcode-inventory` | `inventory_qt/` | `0e3e7b5` | 172 + 183 + 45 |
-| `spoilage-tracker` | `spoilage_qt/` | `d0853fc` | 58 + 49 + 45 |
-| `copos-sim` | `copos_sim_qt/` | `c7bc593` | 42 + 37 + 45 |
-| `copos-bridge` | `copos_bridge_qt/` | `63ac2e0` | 56 + 39 + 45 |
+| `barcode-inventory` | `inventory_qt/` | `0e3e7b5` + GUI wave | 172 + 186 + 51 |
+| `spoilage-tracker` | `spoilage_qt/` | `d0853fc` + GUI wave | 58 + 52 + 51 |
+| `copos-sim` | `copos_sim_qt/` | `c7bc593` + GUI wave | 42 + 39 + 51 |
+| `copos-bridge` | `copos_bridge_qt/` | `63ac2e0` + GUI wave | 56 + 39 + 51 |
+
+**GUI feature wave (2026-12-24):** multi-select bulk actions (#11), expiry
+dashboard cards (#14), inline price/quantity editing (#16), compact dropdown
+toolbar menus (#16a), and the shared Settings dialog with light/dark/system
+theme + table font/preferences (#20). `suiteqt/preferences.py` (Preferences +
+SettingsDialog) and `suiteqt.widgets.InlineEditDelegate` / `menu_button` /
+`add_menu_action` are shared across the four apps; inventory and spoilage
+toolbars are now grouped dropdown sets; spoilage adds painted 7-day bars,
+red-flag and waste-trend cards with click-to-filter; CoPOS Sim item list
+supports multi-select delete/CSV export.
 
 Monorepos synced and audited: `grocerystack` `cc63e8c` (all four apps, all Qt
 suites plus web 112/112); `groceryslim` `8ba3aad` (POS-free: CoPOS populate

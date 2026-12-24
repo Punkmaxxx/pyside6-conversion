@@ -1,42 +1,53 @@
 # Handoff — PySide6 conversion repo
 
-State as of 2026-12-24 (parity gaps closed; 353 tests green; port-back and
+State as of 2026-12-24 (parity gaps closed; **367 tests green**; port-back and
 monorepo sync landed; Linux `.deb` 0.2.0 packaging landed; Windows deferred;
-desktop typography now follows GNOME font family/point size/text-scaling).
+desktop typography now follows GNOME font family/point size/text-scaling;
+latest GUI wave adds bulk actions, expiry dashboard, inline edits, compact
+dropdown toolbars and shared Settings dialog with dark/light/system theme).
 
 ## What is done
 
-- `suiteqt/` shared PySide6 framework: theme (system font/scaling aware:
-  reads GNOME `gsettings` font-name/text-scaling-factor, env overrides
-  `SUITEQT_UI_FONT`/`SUITEQT_MONO_FONT`/`SUITEQT_FONT_PT`/`SUITEQT_FONT_SCALE`),
-  models, widgets, `tableview.py` (Columns menu + QSettings persistence,
+- `suiteqt/` shared PySide6 framework: theme (light/dark/system palettes +
+  system font/scaling aware: reads GNOME `gsettings` font-name/
+  text-scaling-factor, env overrides `SUITEQT_UI_FONT`/`SUITEQT_MONO_FONT`/
+  `SUITEQT_FONT_PT`/`SUITEQT_FONT_SCALE`), `preferences.py` (shared
+  Preferences + SettingsDialog: theme, table font size, default aisle,
+  auto-refresh interval, confirm-before-delete, auto-sync/scheduled-email
+  toggles), models, widgets (`InlineEditDelegate`, `menu_button`,
+  `add_menu_action`), `tableview.py` (Columns menu + QSettings persistence,
   frozen first column, table copy/context menu, toasts), `layouts.py`
   (`FlowLayout` responsive toolbar wrapping), `prefs.py` (QSettings window
   state/search/sort/quick-filter persistence), `shortcuts.py` (Ctrl+F/F5/Esc
   search shortcuts + keyboard power layer + cheat sheet), dialogs (BaseDialog
   unsaved-change guard + DiagnosticsDialog), scan burst filter, QThread
   workers, full workflow UI (login/inbox/tasks/activity/users/access log),
-  upstream repo loader. Inventory main toolbar is compact: discontinued
-  only in edit dialog, no qty +/-1 or Tools dropdown, search/category/
-  re-lookup/delete share one row, all tools direct buttons; tables use
-  per-cell Status pills, Columns ▾ menus, sticky first column, Ctrl+C/copy
-  menu and non-blocking toasts. All headings use consistent Interactive
-  resizing (no Stretch columns).
+  upstream repo loader. Inventory toolbar is now compact grouped dropdowns
+  (Databases/Sync/Product/Tools/Categories/Audit/Columns + Bulk); spoilage
+  toolbar is Entries/Email/Data/Columns; tables use per-cell Status pills,
+  Columns ▾ menus, sticky first column, Ctrl+C/copy menu and non-blocking
+  toasts. All headings use consistent Interactive resizing (no Stretch
+  columns).
 - Four ports under `apps/` reuse upstream data modules read-only (never modify
   `../barcode-inventory`, `../spoilage-tracker`, `../copos-sim`,
   `../copos-bridge`):
-  - `apps/spoilage/` — 49 tests; parity complete (workflow perms/UI, recipients
-    cloud schedule, email/sync workers, scheduler, final sync, stock parity).
-  - `apps/inventory/` — 183 tests; registry, All databases view, background
+  - `apps/spoilage/` — 52 tests; parity complete (workflow perms/UI, recipients
+    cloud schedule, email/sync workers, scheduler, final sync, stock parity)
+    plus painted expiry dashboard cards, multi-select bulk actions, inline
+    settings dialog.
+  - `apps/inventory/` — 186 tests; registry, All databases view, background
     lookup queue + resume/status, details with image/GS1, undo, audit catalog +
     inventory override, Move to: bulk move to another aisle DB, inline Category
-    cell editor + multi-select category combo, price batches, category changes,
+    cell editor + multi-select category combo, inline SRP/Cost/Qty editing,
+    bulk discontinued/export-selected/category actions, compact dropdown
+    toolbar, settings dialog, price batches, category changes,
     CoPOS populate, manage categories, full data-quality UI (+ cloud edit
     enqueue), workflow, Sync Data, Live Mode, local-mode CloudAgent event/status/
     refresh wiring + exit merge.
-  - `apps/copos_sim/` — 37 tests; parity audit complete (blue terminal UI).
-  - `apps/copos_bridge/` — 39 tests; parity audit complete incl. XLSX test + click-sort tables + atomic Amend status + drag-drop Import/help.
-- `tests/` — 45 tests: suite framework (27), shared workflow UI (14),
+  - `apps/copos_sim/` — 39 tests; parity audit complete (blue terminal UI) plus
+    item-list multi-select delete/CSV export.
+  - `apps/copos_bridge/` — 39 tests; parity audit complete incl. XLSX test + click-sort tables + atomic Amend status + drag-drop Import/help + Settings dialog.
+- `tests/` — 51 tests: suite framework (33), shared workflow UI (14),
   cross-app integration (4 via `tests/_helpers/port_ops.py`).
 - Docs: `README.md`, `docs/PORTING.md` (merge-back/packaging plan),
   `docs/PARITY.md` (matrix + gaps), `docs/GUI_FEATURE_IDEAS.md`.

@@ -10,7 +10,19 @@ Columns menu/reorder/sticky column, 5 copy cell/row/selection, 6 toasts, 9
 drag-drop CoPOS files onto Bridge Import, 10 unsaved-changes guard + Enter/Esc,
 12 quick-filter chips on inventory/spoilage, 13 keyboard-first shortcuts
 (F2/Delete/Ctrl+Z/Ctrl+E), 19 Recent databases menu, 25 Health & diagnostics
-dialog. Remaining ideas below are available for the next wave.
+dialog. **Next wave (2026-12-24):** 11 multi-select bulk actions (inventory
+Mark/Clear discontinued + Export selected CSV/JSON + bulk Set category + Move
+to; spoilage Throw away selected / Export selected / Delete selected; CoPOS Sim
+item list multi-select delete/export), 14 expiry dashboard cards (QPainter
+7-day unit bars, red flags, waste trend; click bars/red-flag card to filter),
+16 inline cell editing (`InlineEditDelegate`: double-click SRP/Cost/Qty in
+inventory), 16a compact toolbar dropdown button sets (inventory Databases ▾ /
+Sync ▾ / Product ▾ / Tools ▾ / Categories ▾ / Audit ▾ / Columns ▾ + Bulk ▾;
+spoilage Entries ▾ / Email ▾ / Data ▾ / Columns ▾), 20 shared Settings dialog
+(`suiteqt/preferences.py`: theme light/dark/system, table font size, default
+aisle, auto-refresh interval, confirm-before-delete, auto-sync and scheduled
+email toggles; Help → Settings…, Ctrl+,). Remaining ideas below are available
+for later waves.
 
 ## Quick wins (hours each, high payoff)
 
@@ -53,10 +65,14 @@ dialog. Remaining ideas below are available for the next wave.
 
 ## Medium effort (a day or two each, strong workflow wins)
 
-11. **Multi-select bulk actions in list tables**: `ExtendedSelection` rows →
+11. ✅ **Multi-select bulk actions in list tables**: `ExtendedSelection` rows →
     "Throw away selected", "Export selected", "Set category", "Archive
     discontinued" actions; inventory + spoilage + CoPOS items all benefit.
-    Qt's selection model gives us ranges/Ctrl-click for free.
+    Qt's selection model gives us ranges/Ctrl-click for free. (Inventory:
+    Bulk ▾ menu + Product/context actions for Set category / Mark-Clear
+    discontinued / Export selected / Move to; spoilage: Entries/Data/context
+    actions for Throw away selected / Delete selected / Export selected; CoPOS
+    Sim items: ExtendedSelection + Delete selected / Export selected CSV.)
 12. ✅ **Saved filter views / quick chips** above tables: e.g. spoilage chips
     `Expiring ≤3d`, `Expired`, `Backstock only`, `Mine`; inventory chips
     `Missing lookup info`, `Low stock`, `Discontinued`, per-aisle. Stored in
@@ -65,18 +81,28 @@ dialog. Remaining ideas below are available for the next wave.
     `Ctrl+Z` undo (wire to existing `edit_history` / `undo_history_entries`),
     `Ctrl+E` export, `Alt+1..n` switch aisle tabs. A `QShortcut` table is
     little code and scanner workflows become much faster.
-14. **Expiration / spoilage dashboard cards** in the spoilage main window:
+14. ✅ **Expiration / spoilage dashboard cards** in the spoilage main window:
     Qt painting (simple `QPainter` bar sparkline or `QtCharts` if
     `PySide6-Addons` is acceptable) showing units expiring per day for the next
     7 days, red-flag concentration, and waste trend from history. Purely local
-    data; clicks filter the list.
+    data; clicks filter the list. (Painted `SpoilageDashboard` — 7-day unit
+    bars, red-flag card, waste trend card; click a bar to filter by date,
+    red-flag card to filter flagged UPCs, click again/clear filters to reset.)
 15. **System tray alerts** (`QSystemTrayIcon`): when the app is running,
     show a tray badge/notification for `expired`/`today` lots and red-flag
     items, with "Open spoilage list" action. Useful on the store PC; trivial to
     disable via settings.
-16. **Row expanders / inline editing**: double-click edits a single field
+16. ✅ **Row expanders / inline editing**: double-click edits a single field
     inline with a `QStyledItemDelegate` (e.g. shelf/back counts, price) without
     opening the full dialog; full dialog remains for complex edits.
+    (`suiteqt.widgets.InlineEditDelegate`: double-click SRP/Cost/Qty in the
+    inventory table commits through the DB validation layer; full Details
+    dialog stays for other edits; category keeps its inline dropdown.)
+16a. ✅ **Compact dropdown toolbar sets**: grouped menus replace long button
+    rows (inventory Databases ▾ / Sync ▾ / Product ▾ / Tools ▾ / Categories ▾ /
+    Audit ▾ / Columns ▾ + Bulk ▾; spoilage Entries ▾ / Email ▾ / Data ▾ /
+    Columns ▾) keeping every former button action reachable (and compatible
+    QAction attributes) while freeing table space.
 17. **Split view "table + preview pane"** for inventory: selecting a row shows
     the detail editor docked on the right (`QSplitter`) instead of a modal
     dialog, so scanning/saving many items becomes a two-click rhythm. Reuse
@@ -86,10 +112,13 @@ dialog. Remaining ideas below are available for the next wave.
     export summaries — replacing "copy to clipboard and paste elsewhere".
 19. ✅ **Recent files / databases menu** for inventory (`QMenu` + QSettings):
     reopen the last aisles/DBs quickly, with missing-path prompts.
-20. **Settings dialog** (shared `suiteqt` Preferences dialog): theme
+20. ✅ **Settings dialog** (shared `suiteqt` Preferences dialog): theme
     light/dark/system, table font size, default aisle, auto-refresh interval,
     confirm-before-delete, cloud sync/email toggles. One place per app instead
-    of scattered env vars.
+    of scattered env vars. (`suiteqt/preferences.py` Preferences +
+    SettingsDialog; Help → Settings… / Ctrl+, in inventory, spoilage and
+    CoPOS Bridge; theme applies immediately and the dark palette/QSS follows
+    `settings/theme`, `settings/table_font_scale`, etc.)
 
 ## Later / strategic (bigger, but enabled by Qt)
 
