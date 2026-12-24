@@ -13,13 +13,13 @@ monorepos (2026-12-24). Staging remains the reference/regression baseline.
 
 | App | Port | Upstream data layer (read-only) | Tests |
 |---|---|---|---|
-| Spoilage Tracker | `apps/spoilage/` | `../spoilage-tracker` (`spoilage_db`, `inventory_parity`, `spoilage_mail`, `spoilage_sync`, `workflow_client`) | **42/42** |
-| Barcode Inventory scanner | `apps/inventory/` | `../barcode-inventory` (`inventory_db`, `data_quality`, `spoilage_bridge`, `workflow_client`, `cloud_sync`, `cloud_agent`) | **174/174** |
-| CoPOS terminal simulator | `apps/copos_sim/` | `../copos-sim` (`copos_sim_db`, `copos_sources`) | **33/33** |
-| CoPOS file bridge | `apps/copos_bridge/` | `../copos-bridge` (`translator`, `normalize`, `copos_formats`, `store`, `backups`, optional `copos_amend`) | **34/34** |
+| Spoilage Tracker | `apps/spoilage/` | `../spoilage-tracker` (`spoilage_db`, `inventory_parity`, `spoilage_mail`, `spoilage_sync`, `workflow_client`) | **45/45** |
+| Barcode Inventory scanner | `apps/inventory/` | `../barcode-inventory` (`inventory_db`, `data_quality`, `spoilage_bridge`, `workflow_client`, `cloud_sync`, `cloud_agent`) | **179/179** |
+| CoPOS terminal simulator | `apps/copos_sim/` | `../copos-sim` (`copos_sim_db`, `copos_sources`) | **35/35** |
+| CoPOS file bridge | `apps/copos_bridge/` | `../copos-bridge` (`translator`, `normalize`, `copos_formats`, `store`, `backups`, optional `copos_amend`) | **36/36** |
 | Shared framework + workflow UI | `suiteqt/` → `tests/` | — | **32/32** (18 framework + 14 workflow UI) |
 | Cross-app integration | `tests/test_integration.py` | all four ports chained end-to-end | **4/4** |
-| **Total** | | | **319/319 passing** |
+| **Total** | | | **335/335 passing** |
 
 Every suite runs headless (`QT_QPA_PLATFORM=offscreen`) against synthetic temp
 SQLite fixtures — no real store data, no network calls, no secrets. The
@@ -61,7 +61,7 @@ cd pyside6-conversion
 ./run.sh copos-sim              # blue-screen terminal simulator (use --demo to seed)
 ./run.sh copos-bridge           # Export → CoPOS / Import ← CoPOS / Amend CoPOS DB tabs
 
-./scripts/run_tests.sh          # all 319 tests offscreen
+./scripts/run_tests.sh          # all 335 tests offscreen
 ```
 
 Each app accepts `--help` for DB/path flags. The shared venv `.venv/` (Python

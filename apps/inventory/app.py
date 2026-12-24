@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import queue
 import sys
 import threading
@@ -71,11 +72,19 @@ from suiteqt.scan import ScannerBurstFilter  # noqa: E402
 from suiteqt.theme import PAL, apply_theme, font_css  # noqa: E402
 from suiteqt.widgets import (  # noqa: E402
     ActivityLog,
+    StatusPillDelegate,
     button,
     hline,
     label,
     table_card,
 )
+from suiteqt.tableview import (  # noqa: E402
+    ColumnController,
+    enable_frozen_first_column,
+    install_table_copy,
+    notify,
+)
+from suiteqt.layouts import FlowLayout  # noqa: E402
 
 from bridge import UPSTREAM_DIR, cloud_agent as ca_mod, cloud_sync, dq, idb, spoilage_bridge  # noqa: E402
 from bridge import workflow_client as wf_client  # noqa: E402
@@ -105,11 +114,13 @@ from dialogs import (  # noqa: E402
 from dq_ui import open_data_quality_dialog  # noqa: E402
 from models import (  # noqa: E402
     DEFAULT_SPOILAGE_BASE_URL,
+    STATUS_PILL_COLORS,
     build_spoilage_check_link,
     decorate_row,
     needs_lookup_highlight,
     sort_rows,
     spoilage_check_args,
+    status_display,
     table_columns,
 )
 from workflow_tools import (  # noqa: E402
@@ -118,6 +129,14 @@ from workflow_tools import (  # noqa: E402
 )
 
 ALL_DATABASES_LABEL = "All databases"
+
+
+def _alive_dialog(dialog) -> bool:
+    try:
+        dialog.isHidden()
+        return True
+    except RuntimeError:
+        return False
 
 
 class InlineCategoryCombo(QComboBox):
@@ -139,6 +158,14 @@ STUB_TOOLS = (
     ("manage_categories", "Manage categories…"),
 )
 TOOLS = STUB_TOOLS
+
+
+def default_spoilage_link_callback(link: str, info: dict):
+    """Launch the sibling Spoilage Tracker GUI (Tk parity default)."""
+    ok, msg = spoilage_bridge.launch_spoilage_check(
+        info.get("code", ""), info.get("shelf", 0),
+        info.get("backstock", 0), info.get("total", 0))
+    return ok, msg
 
 
 def offline_lookup_provider(code: str):
@@ -204,10 +231,18 @@ class InventoryMainWindow(QMainWindow):
         self.lookup_retry_delay = float(lookup_retry_delay)
         self._lookup_sleep = lookup_sleep or time.sleep
         self._db_closed = False
-        self.workflow_state_path = (Path(workflow_state_path) if workflow_state_path
-                                    else HERE / "data" / "workflow-session.json")
-        self.cloud_config_path = (Path(cloud_config_path) if cloud_config_path
-                                  else HERE / "data" / "cloud-sync.json")
+        if workflow_state_path is not None:
+            self.workflow_state_path = Path(workflow_state_path)
+        elif os.environ.get("WORKFLOW_SESSION_PATH"):
+            self.workflow_state_path = Path(os.environ["WORKFLOW_SESSION_PATH"]).expanduser()
+        else:
+            self.workflow_state_path = HERE / "data" / "workflow-session.json"
+        if cloud_config_path is not None:
+            self.cloud_config_path = Path(cloud_config_path)
+        elif os.environ.get("CLOUD_SYNC_CONFIG"):
+            self.cloud_config_path = Path(os.environ["CLOUD_SYNC_CONFIG"]).expanduser()
+        else:
+            self.cloud_config_path = HERE / "data" / "cloud-sync.json"
         self.cloud_api = cloud_api if cloud_api is not None else cloud_sync
         self.cloud_agent = None
         self._cloud_interval = sync_interval
@@ -220,7 +255,8 @@ class InventoryMainWindow(QMainWindow):
         self._cat_editor_index = None
         self._cat_editor_code = None
 
-        base_dir = Path(databases_dir) if databases_dir else HERE / "data" / "databases"
+        base_dir = (Path(databases_dir) if databases_dir
+                    else HERE / "data" / "databases")
         self.registry = idb.DatabaseRegistry(base_dir=base_dir)
         self.category_reg = idb.CategoryRegistry(base_dir=base_dir)
 
@@ -384,7 +420,7 @@ class InventoryMainWindow(QMainWindow):
         layout.addLayout(status_row)
 
         # ── Row 1: database controls + export/details ──
-        row1 = QHBoxLayout()
+        row1 = FlowLayout(spacing=6)
         row1.addWidget(label("Database:", "muted"))
         self.db_combo = QComboBox()
         self.db_combo.setMinimumWidth(170)
@@ -404,7 +440,6 @@ class InventoryMainWindow(QMainWindow):
             "Live Mode", self._toggle_live_mode,
             tooltip="Mirror the shared cloud database (Live Mode)")
         row1.addWidget(self.live_btn)
-        row1.addStretch(1)
         self.details_btn = button("Details…", self.show_selected_details,
                                   tooltip="Edit the selected product (or double-click a row)")
         row1.addWidget(self.details_btn)
@@ -422,7 +457,7 @@ class InventoryMainWindow(QMainWindow):
         layout.addLayout(row1)
 
         # ── Row 2: audit modes + tools ──
-        row2 = QHBoxLayout()
+        row2 = FlowLayout(spacing=6)
         row2.addWidget(label("Audit modes:", "muted"))
         self.audit_btn = button("Audit catalog", self.toggle_audit_mode,
                                 tooltip="Audit catalog: existing UPCs ignored; new UPCs highlighted green")
@@ -434,12 +469,14 @@ class InventoryMainWindow(QMainWindow):
         row2.addWidget(self.inventory_audit_btn)
         self.anomalies_btn = button("Anomalies", self.show_audit_anomalies)
         row2.addWidget(self.anomalies_btn)
-        row2.addStretch(1)
+        self.columns_btn = button("Columns ▾",
+                                  tooltip="Show/hide, reorder or reset table columns")
+        row2.addWidget(self.columns_btn)
         row2.addWidget(label("Green = new · orange = unscanned", "muted"))
         layout.addLayout(row2)
 
         # Tool buttons live on their own row so every button gets its full label.
-        row2_tools = QHBoxLayout()
+        row2_tools = FlowLayout(spacing=6)
         self.undo_btn = button("Undo changes…", self._show_undo_history)
         row2_tools.addWidget(self.undo_btn)
         self.dq_btn = button("Data quality…", self._show_data_quality)
@@ -466,7 +503,6 @@ class InventoryMainWindow(QMainWindow):
             "Category changes…", lambda: self._open_category_changes_ui(),
             tooltip="Submit and approve category rename/delete requests")
         row2_tools.addWidget(self.category_changes_btn)
-        row2_tools.addStretch(1)
         layout.addLayout(row2_tools)
 
         layout.addWidget(hline())
@@ -522,9 +558,26 @@ class InventoryMainWindow(QMainWindow):
         self.table.doubleClicked.connect(self._on_row_double_clicked)
         self.table.selectionModel().selectionChanged.connect(self._on_selection_changed)
         autosize_columns(self.table, self.columns, caps={
-            "upc": 175, "title": 420, "brand": 160, "category": 180,
-            "size": 110, "srp": 80, "cost": 80, "qty": 60, "database": 140,
-        }, stretch_key="title")
+            "upc": 175, "title": 300, "brand": 160, "category": 180,
+            "size": 110, "srp": 80, "cost": 80, "qty": 60,
+            "status": 100, "database": 140,
+        })
+        # Movable/hideable columns, consistent interactive resizing for every
+        # heading (no Stretch column), persisted per user via QSettings.
+        self.column_controller = ColumnController(
+            self.table, self.columns, settings_key="inventory", parent=self,
+            pinned_key="upc")
+        self.table._suite_columns = self.column_controller
+        self.columns_btn.setMenu(
+            self.column_controller.build_menu(self.columns_btn))
+        self.status_col_index = self._column_index("status")
+        if self.status_col_index >= 0:
+            self.table.setItemDelegateForColumn(
+                self.status_col_index,
+                StatusPillDelegate(colors=STATUS_PILL_COLORS, width_hint=94,
+                                   parent=self.table))
+        install_table_copy(self.table, cell_label="UPC")
+        enable_frozen_first_column(self.table, sticky_key="upc")
         layout.addWidget(table_card(self.table), 1)
 
         # ── Activity log ──
@@ -548,7 +601,7 @@ class InventoryMainWindow(QMainWindow):
         audit_menu.addAction("Audit catalog", self.toggle_audit_mode)
         audit_menu.addAction("Audit inventory", self.toggle_inventory_audit_mode)
         audit_menu.addAction("Anomalies", self.show_audit_anomalies)
-        audit_menu.addAction("Reset audit marks", self._reset_audit_marks)
+        audit_menu.addAction("Reset audit marks", lambda: self._reset_audit_marks())
 
         # Every tool has a direct button; no redundant Tools dropdown/menu.
         # Keep QAction aliases for programmatic callers/tests.
@@ -570,6 +623,13 @@ class InventoryMainWindow(QMainWindow):
     # ------------------------------------------------------------------
     def _log(self, msg: str) -> None:
         self.activity_log.log(msg)
+
+    def _toast(self, msg: str, kind: str = "info", ms: int = 2600):
+        """Non-blocking toast for instant feedback (log keeps audit detail)."""
+        try:
+            return notify(self, msg, kind=kind, ms=ms)
+        except Exception:  # noqa: BLE001 - feedback must never break an action
+            return None
 
     def clear_log(self) -> None:
         self.activity_log.clear()
@@ -729,9 +789,6 @@ class InventoryMainWindow(QMainWindow):
         self.search_entry.blockSignals(True)
         self.search_entry.clear()
         self.search_entry.blockSignals(False)
-        self._sort_col = None
-        self._sort_desc = False
-        self._update_heading_indicators()
         if leaving_all:
             self._set_all_databases_controls(False)
         self.refresh_list()
@@ -1111,6 +1168,11 @@ class InventoryMainWindow(QMainWindow):
         return self._sync_data_dialog
 
     def _cloud_sync_before_wipe(self) -> None:
+        # Cancel every pending lookup first so an in-flight result cannot write
+        # back into the freshly wiped database (Tk parity).
+        for slug in list(self._pending_jobs):
+            self._cancel_pending_database(slug)
+        self._pending_jobs.clear()
         try:
             self.db.close()
         except Exception:
@@ -1184,6 +1246,20 @@ class InventoryMainWindow(QMainWindow):
             self.cloud_status_text = text
             if hasattr(self, "cloud_status_label"):
                 self.cloud_status_label.setText(text)
+                low = text.lower()
+                if any(tok in low for tok in ("synced", "up to date", "connected")):
+                    bg, fg = "#DCFCE7", "#166534"
+                elif any(tok in low for tok in ("offline", "error", "failed", "conflict")):
+                    bg, fg = "#FEE2E2", "#991B1B"
+                elif any(tok in low for tok in ("syncing", "pending", "waiting")):
+                    bg, fg = "#FEF3C7", "#92400E"
+                else:
+                    bg, fg = PAL["sidebar"], PAL["secondary"]
+                self.cloud_status_label.setStyleSheet(
+                    f"background: {bg}; color: {fg}; padding: 3px 9px; "
+                    f"border-radius: 8px; {font_css(0.85)}")
+                if any(tok in low for tok in ("synced", "sync complete", "up to date")):
+                    self._toast(text, "success")
             return
         if kind == "refresh":
             try:
@@ -1760,6 +1836,7 @@ class InventoryMainWindow(QMainWindow):
             databases = (res or {}).get("databases", 0)
             self._log(f"Live refresh: {changed} cloud row(s) synced "
                       f"({databases} databases)")
+            self._toast(f"Synced {changed} cloud row(s)", "success")
         self._schedule_live_refresh(30000)
         return res
 
@@ -2200,7 +2277,7 @@ class InventoryMainWindow(QMainWindow):
             except Exception:
                 pass
             return True
-        if self._live_pending > 0 or self._live_resolving:
+        if self._live_pending > 0 or self._live_resolving or not self._live_q.empty():
             self._log(f"Live Mode: {self._live_pending} live scan(s) still queued — "
                       "wait for them to finish before exiting.")
             return False
@@ -2468,14 +2545,12 @@ class InventoryMainWindow(QMainWindow):
         base_labels = {
             "upc": "UPC/EAN", "title": "Product", "brand": "Brand",
             "category": "Category", "size": "Size", "srp": "SRP",
-            "cost": "Cost", "qty": "Qty", "database": "Database",
+            "cost": "Cost", "qty": "Qty", "status": "Status",
+            "database": "Database",
         }
         for col in self.columns:
-            base = base_labels.get(col.key, col.label)
-            arrow = ""
-            if col.key == self._sort_col:
-                arrow = "  ▼" if self._sort_desc else "  ▲"
-            col.label = base + arrow
+            col.label = base_labels.get(col.key, col.label)
+        # Native QHeaderView sort indicator only (no duplicate text arrow).
         set_sort_indicator(self.table, self.columns, self._sort_col or "",
                            self._sort_desc)
         self.model.headerDataChanged.emit(Qt.Orientation.Horizontal, 0,
@@ -2560,12 +2635,16 @@ class InventoryMainWindow(QMainWindow):
         index = self.model.index(r_idx, col)
         if not index.isValid():
             return None
-        combo = InlineCategoryCombo(self.table)
+        self.table.scrollTo(index)
+        combo = InlineCategoryCombo(self.table.viewport())
         combo.addItem("")
         combo.addItems(list(self.category_reg.list_categories()))
         cat = row.get("category") or ""
         pos = combo.findText(cat)
         combo.setCurrentIndex(pos if pos >= 0 else 0)
+        cell = self.table.visualRect(index)
+        combo.setGeometry(cell.x(), cell.y(), max(cell.width(), 240),
+                          max(cell.height(), 28))
 
         def close() -> None:
             if getattr(self, "_cat_editor", None) is combo:
@@ -2581,8 +2660,8 @@ class InventoryMainWindow(QMainWindow):
         self._cat_editor = combo
         self._cat_editor_index = index
         self._cat_editor_code = code
-        self.table.setIndexWidget(index, combo)
-        self.table.scrollTo(index)
+        combo.show()
+        combo.raise_()
         QTimer.singleShot(0, lambda: combo.setFocus()
                           if getattr(self, "_cat_editor", None) is combo else None)
         return combo
@@ -2652,10 +2731,12 @@ class InventoryMainWindow(QMainWindow):
             return
         if not code.isdigit():
             self._log(f"Ignored non-numeric input: {code!r}")
+            self._toast(f"Invalid UPC/EAN: {code}", "error")
             return
         if not idb.is_valid_gtin(code):
             self._log(f"{code}: warning — GTIN check digit failed "
                       f"(possible mis-scan); recording anyway")
+            self._toast(f"Invalid GTIN check digit: {code}", "warning")
         if self.live_mode:
             self._live_process_scan(code)
             return
@@ -2680,6 +2761,7 @@ class InventoryMainWindow(QMainWindow):
             rec = self.db.record_scan(code, None, [], 1)
             self._log(f"{code}  {rec['title'] or '(no title)'}  "
                       f"[+1 → qty {rec['quantity_on_hand']}] already in database")
+            self._toast(f"Saved 1 unit · qty {rec['quantity_on_hand']}", "success")
             self.refresh_list(prefer_code=code)
             return
         # Unknown/new: write the UPC + quantity into THIS database immediately
@@ -2708,6 +2790,7 @@ class InventoryMainWindow(QMainWindow):
             else:
                 self._log(f"{code}: scan recorded as unknown in {self.label} "
                           f"(qty {rec['quantity_on_hand']}) — queued for lookup")
+        self._toast(f"Saved {code} — lookup queued", "success")
         self.refresh_list(prefer_code=code)
         self._update_queue_status()
 
@@ -2753,6 +2836,7 @@ class InventoryMainWindow(QMainWindow):
             new_qty = max(0, int((row or {}).get("quantity_on_hand") or 0) + delta)
             self.db.set_quantity(code, new_qty)
             self._log(f"{code}: quantity set to {new_qty}")
+            self._toast(f"Saved quantity: {new_qty}", "success")
             self.refresh_list(prefer_code=code)
             return new_qty
         updated = 0
@@ -2777,11 +2861,13 @@ class InventoryMainWindow(QMainWindow):
             noun = "product" if updated == 1 else "products"
             extra = f" ({skipped} already at 0)" if skipped else ""
             self._log(f"Adjusted quantity ({label_txt}) for {updated} selected {noun}{extra}.")
+            self._toast(f"Saved {updated} {noun}", "success")
         elif skipped:
             self._log(f"No quantity changes — {skipped} selected product(s) already at 0.")
         if failures:
             detail = ", ".join(f"{c} ({r})" for c, r in failures[:6])
             self._log(f"Quantity update failed for {len(failures)} product(s): {detail}")
+            self._toast(f"Could not save {len(failures)} product(s)", "error")
         self.refresh_list(prefer_code=codes[0], keep_codes=codes)
         return updated
 
@@ -2814,9 +2900,12 @@ class InventoryMainWindow(QMainWindow):
         if len(codes) > 1 and deleted:
             self._log(f"Deleted {deleted} of {len(codes)} selected "
                       f"products from {self.label}.")
+        if deleted:
+            self._toast(f"Deleted {deleted} product(s)", "success")
         if failures:
             detail = ", ".join(f"{code} ({reason})" for code, reason in failures[:6])
             self._log(f"Delete failed for {len(failures)} product(s): {detail}")
+            self._toast(f"Delete failed for {len(failures)} product(s)", "error")
         self.refresh_list()
         self._update_queue_status()
         return deleted
@@ -2879,6 +2968,7 @@ class InventoryMainWindow(QMainWindow):
             suffix = (f" ({skipped} already queued or running)"
                       if skipped else "")
             self._log(f"Queued {queued} {noun} for re-lookup{suffix}.")
+            self._toast(f"Queued {queued} {noun} for re-lookup", "info")
         else:
             self._log(f"All {len(codes)} selected product(s) are already "
                       "queued or running.")
@@ -2921,6 +3011,7 @@ class InventoryMainWindow(QMainWindow):
         if row is None:
             return False
         self._log(f"{code}: category set to '{category or '(none)'}'")
+        self._toast(f"Category saved: {category or '(none)'}", "success")
         self.refresh_list(prefer_code=code)
         return True
 
@@ -2968,14 +3059,17 @@ class InventoryMainWindow(QMainWindow):
         shown = category or "(no category)"
         if changed and len(codes) == 1:
             self._log(f"{codes[0]}: moved to category {shown}")
+            self._toast(f"Category saved: {shown}", "success")
         elif changed:
             noun = "product" if changed == 1 else "products"
             self._log(f"Moved {changed} selected {noun} to category {shown}.")
+            self._toast(f"Saved category for {changed} {noun}", "success")
         elif len(codes) == 1:
             self._log(f"{codes[0]}: already in category {shown}.")
         if failures:
             detail = ", ".join(f"{c} ({r})" for c, r in failures[:6])
             self._log(f"Category update failed for {len(failures)} product(s): {detail}")
+            self._toast(f"Category update failed for {len(failures)} product(s)", "error")
         self._refresh_keep_selection(codes, prefer=codes[0] if codes else None)
         return changed
 
@@ -3079,6 +3173,7 @@ class InventoryMainWindow(QMainWindow):
             if moved:
                 self._log(f"Moved {len(moved)} product(s) from '{self.label}' "
                           f"to '{target_match}' (live).")
+                self._toast(f"Moved {len(moved)} product(s) to {target_match}", "success")
             for err in errors[:6]:
                 self._log(f"Move failed for {err}")
             self.refresh_list(prefer_code=moved[0] if moved else None)
@@ -3116,6 +3211,7 @@ class InventoryMainWindow(QMainWindow):
         if moved:
             self._log(f"Moved {len(moved)} product(s) from '{self.label}' "
                       f"to '{target_match}'.")
+            self._toast(f"Moved {len(moved)} product(s) to {target_match}", "success")
             self.refresh_list(prefer_code=moved[0] if moved else None)
         if errors:
             for err in errors[:6]:
@@ -3194,6 +3290,7 @@ class InventoryMainWindow(QMainWindow):
         else:
             self._log("Audit catalog mode OFF — normal scanning "
                       "(existing quantities increment).")
+        self._toast("Audit catalog mode " + ("ON" if self.audit_mode else "OFF"), "info")
 
     def toggle_inventory_audit_mode(self) -> None:
         if self._guard_all_databases("run audits"):
@@ -3223,6 +3320,7 @@ class InventoryMainWindow(QMainWindow):
                       "you'll be asked to open a Spoilage check for this item.")
         else:
             self._log("Audit inventory mode OFF — normal scanning.")
+        self._toast("Audit inventory mode " + ("ON" if self.inventory_audit_mode else "OFF"), "info")
 
     def show_audit_anomalies(self):
         if self._guard_all_databases("run audits"):
@@ -3324,6 +3422,7 @@ class InventoryMainWindow(QMainWindow):
         changed = [key for key in fields if before.get(key) != row.get(key)]
         if changed:
             self._log(f"Updated product {upc}: {', '.join(changed)}")
+            self._toast(f"Saved product {upc}", "success")
         else:
             self._log(f"Saved product {upc} (no changes)")
         self.refresh_list(prefer_code=upc)
@@ -3350,7 +3449,21 @@ class InventoryMainWindow(QMainWindow):
         dlg = self.build_details_dialog(code)
         if dlg is None:
             return None
-        dlg.exec()
+        # Non-modal like Tk's DetailPopover: keep scanning/selecting while open.
+        dlg.setModal(False)
+        dialogs = [d for d in getattr(self, "_details_dialogs", [])
+                   if _alive_dialog(d) and d is not dlg]
+        dialogs.append(dlg)
+        self._details_dialogs = dialogs
+
+        def _finished(_result=None, d=dlg):
+            self._details_dialogs = [x for x in getattr(self, "_details_dialogs", [])
+                                     if x is not d and _alive_dialog(x)]
+
+        dlg.finished.connect(_finished)
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
         return dlg
 
     def show_selected_details(self) -> None:
@@ -3642,8 +3755,6 @@ class InventoryMainWindow(QMainWindow):
             self._log("Data quality tools are unavailable in Live Mode — exit "
                       "Live Mode to use them locally (or use the web app).")
             return None
-        if not self._workflow_write_ok("use Data quality tools"):
-            return None
         dlg = open_data_quality_dialog(
             self, self, url_opener=self._handle_open_url)
         self._data_quality_dialog = dlg
@@ -3719,10 +3830,6 @@ class InventoryMainWindow(QMainWindow):
 
     def _open_copos_populate(self):
         if self._guard_all_databases("use Populate from CoPOS"):
-            return None
-        if self.live_mode:
-            self._log("Populate from CoPOS is unavailable in Live Mode — exit "
-                      "Live Mode to use it.")
             return None
         if not self._workflow_write_ok("populate from CoPOS"):
             return None
@@ -3829,7 +3936,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="single aisle SQLite database file path")
     parser.add_argument("--databases-dir", default=None,
                         help="labeled database registry directory "
-                             "(default: apps/inventory/data/databases, gitignored)")
+                             "(default: databases/ next to the scripts)")
     parser.add_argument("--label", default=None,
                         help="labeled database to open (e.g. an aisle)")
     parser.add_argument("--spoilage-db", default=None,
@@ -3845,11 +3952,11 @@ def build_parser() -> argparse.ArgumentParser:
                         help="opt-in: use the upstream online lookup chain "
                              "(network calls)")
     parser.add_argument("--workflow-session", default=None,
-                        help="workflow session cache file path (default: "
-                             "apps/inventory/data/workflow-session.json)")
+                        help="workflow session cache file path "
+                             "(default: workflow-session.json next to the scripts)")
     parser.add_argument("--cloud-config", default=None,
-                        help="cloud sync config file path (default: "
-                             "apps/inventory/data/cloud-sync.json)")
+                        help="cloud sync config file path "
+                             "(default: cloud-sync.json next to the scripts)")
     return parser
 
 
@@ -3873,9 +3980,11 @@ def main(argv=None) -> int:
         db_path=args.db,
         databases_dir=databases_dir,
         label=args.label,
-        spoilage_db_path=args.spoilage_db,
+        spoilage_db_path=(args.spoilage_db or str(
+            spoilage_bridge.default_spoilage_store_path())),
         lookup_provider=provider,
         offline=offline,
+        open_link_callback=default_spoilage_link_callback,
         copos_db_path=args.copos_db,
         fetch_image=(None if offline else default_fetch_image),
         workflow_state_path=args.workflow_session,
