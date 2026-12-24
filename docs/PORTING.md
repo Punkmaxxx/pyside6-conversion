@@ -41,7 +41,7 @@ DBs + synthetic fixtures. Demo data helpers use SQLite's backup API to copy loca
 data into ignored `apps/<app>/data/` — those copies never go into git.
 
 Why reuse upstream modules now instead of copying code: the existing test
-suites (inventory 171, spoilage 47, copos-sim 42, copos-bridge 50+1) continue to
+suites (inventory 171, spoilage 57, copos-sim 42, copos-bridge 55+1 = 56) continue to
 guard the shared logic on every run, and the ports can demonstrate the future
 integration contract (UI package + data package) without fork drift.
 

@@ -42,7 +42,7 @@ for _path in (str(HERE), str(REPO)):
     if _path not in sys.path:
         sys.path.insert(0, _path)
 
-from PySide6.QtCore import Qt, QTimer, QUrl  # noqa: E402
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal  # noqa: E402
 from PySide6.QtGui import QAction, QDesktopServices, QKeySequence  # noqa: E402
 from PySide6.QtWidgets import (  # noqa: E402
     QApplication,
@@ -78,7 +78,7 @@ from suiteqt.widgets import (  # noqa: E402
     table_card,
 )
 
-from bridge import UPSTREAM_DIR, cloud_sync, dq, idb, spoilage_bridge  # noqa: E402
+from bridge import UPSTREAM_DIR, cloud_agent as ca_mod, cloud_sync, dq, idb, spoilage_bridge  # noqa: E402
 from bridge import workflow_client as wf_client  # noqa: E402
 import suiteqt.workflow_ui as workflow_ui  # noqa: E402
 from category_manage import (  # noqa: E402
@@ -98,6 +98,7 @@ from dialogs import (  # noqa: E402
     EditDatabasesDialog,
     InventoryAuditDialog,
     ManualAddDialog,
+    MoveToDatabaseDialog,
     ProductDetailsDialog,
     UndoHistoryDialog,
     default_fetch_image,
@@ -118,6 +119,18 @@ from workflow_tools import (  # noqa: E402
 )
 
 ALL_DATABASES_LABEL = "All databases"
+
+
+class InlineCategoryCombo(QComboBox):
+    """Read-only category dropdown overlay used by the inline cell editor."""
+
+    escaped = Signal()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802 (Qt naming)
+        if event.key() == Qt.Key.Key_Escape:
+            self.escaped.emit()
+            return
+        super().keyPressEvent(event)
 
 # Tool identifiers + menu labels (wired to real dialogs/windows in the port).
 STUB_TOOLS = (
@@ -178,7 +191,8 @@ class InventoryMainWindow(QMainWindow):
                  workflow_client=None, workflow_state_path=None,
                  cloud_config_path=None, cloud_api=None,
                  copos_db_path=None, open_url_callback=None, fetch_image=None,
-                 lookup_retry_delay: float = 0.8, lookup_sleep=None):
+                 lookup_retry_delay: float = 0.8, lookup_sleep=None,
+                 sync_background=None, sync_interval=None):
         super().__init__()
         self.offline = bool(offline)
         self.lookup_provider = lookup_provider or offline_lookup_provider
@@ -197,6 +211,15 @@ class InventoryMainWindow(QMainWindow):
                                   else HERE / "data" / "cloud-sync.json")
         self.cloud_api = cloud_api if cloud_api is not None else cloud_sync
         self.cloud_agent = None
+        self._cloud_interval = sync_interval
+        self._cloud_events: queue.Queue = queue.Queue()
+        self._cloud_poll_timer = QTimer(self)
+        self._cloud_poll_timer.setInterval(200)
+        self._cloud_poll_timer.timeout.connect(self._poll_cloud_events)
+        self.cloud_status_text = ""
+        self._cat_editor = None
+        self._cat_editor_index = None
+        self._cat_editor_code = None
 
         base_dir = Path(databases_dir) if databases_dir else HERE / "data" / "databases"
         self.registry = idb.DatabaseRegistry(base_dir=base_dir)
@@ -215,6 +238,7 @@ class InventoryMainWindow(QMainWindow):
             pass
         self.workflow_identity = getattr(self.workflow_client, "identity", None)
 
+        self._init_cloud_agent(db_path, sync_background)
         if db_path is not None:
             self.label = idb.DatabaseRegistry.label_for_path(db_path)
             self.db = self.registry.open_path(db_path)
@@ -305,6 +329,9 @@ class InventoryMainWindow(QMainWindow):
         self._lookup_poll_timer.start()
         self._resume_pending_lookups()
         self._update_queue_status()
+        if self.cloud_agent is not None:
+            self.cloud_agent.start()
+            self._cloud_poll_timer.start()
 
     # ------------------------------------------------------------------
     # UI construction
@@ -346,6 +373,10 @@ class InventoryMainWindow(QMainWindow):
         self.queue_status_label.setStyleSheet(
             f"color: {PAL['secondary']}; font-size: 11px;")
         header.addWidget(self.queue_status_label)
+        self.cloud_status_label = label("", "muted")
+        self.cloud_status_label.setStyleSheet(
+            f"color: {PAL['secondary']}; font-size: 10px;")
+        header.addWidget(self.cloud_status_label)
         layout.addLayout(header)
 
         # ── Row 1: database controls + export/details ──
@@ -407,6 +438,10 @@ class InventoryMainWindow(QMainWindow):
             "Populate from CoPOS…", self._open_copos_populate,
             tooltip="Preview CoPOS item fields for UPCs and apply selected changes")
         row2.addWidget(self.copos_populate_btn)
+        self.move_to_btn = button(
+            "Move to:", self._move_selected_database,
+            tooltip="Move selected products to another aisle database")
+        row2.addWidget(self.move_to_btn)
         self.tools_btn = button("Tools ▾")
         tools_menu = QMenu(self.tools_btn)
         self.tool_actions: dict[str, QAction] = {}
@@ -500,6 +535,7 @@ class InventoryMainWindow(QMainWindow):
         self.table.setAlternatingRowColors(False)
         self.table.horizontalHeader().setSectionsClickable(True)
         self.table.horizontalHeader().sectionClicked.connect(self._on_header_clicked)
+        self.table.clicked.connect(self._on_table_clicked)
         self.table.doubleClicked.connect(self._on_row_double_clicked)
         self.table.selectionModel().selectionChanged.connect(self._on_selection_changed)
         autosize_columns(self.table, self.columns, caps={
@@ -580,10 +616,20 @@ class InventoryMainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Labeled databases
     # ------------------------------------------------------------------
+    def _default_databases_dir(self) -> Path:
+        return (HERE / "data" / "databases").resolve()
+
     def _open_label_db(self, label: str):
         if getattr(self, "live_mode", False):
             path = self.registry.path_for(label)
             return LiveInventoryDB(str(path), self)
+        agent = getattr(self, "cloud_agent", None)
+        if agent is not None:
+            slug = idb.slugify(label)
+            path = cloud_sync.local_db_path(self.registry, slug)
+            return ca_mod.SyncedInventoryDB(
+                str(path), agent, slug, label,
+                audit_getter=lambda: self.audit_mode)
         return self.registry.open(label)
 
     def _current_slug(self) -> str:
@@ -1010,6 +1056,10 @@ class InventoryMainWindow(QMainWindow):
             self.copos_populate_btn.setEnabled(
                 write_ok and self._workflow_perm("canWriteInventory", True)
                 and not live and not all_view)
+        if hasattr(self, "move_to_btn"):
+            self.move_to_btn.setEnabled(
+                write_ok and self._workflow_perm("canEditProductMetadata", True)
+                and not all_view)
         self._update_action_buttons()
         if ident:
             user = ident.get("user") or {}
@@ -1092,6 +1142,120 @@ class InventoryMainWindow(QMainWindow):
         agent = getattr(self, "cloud_agent", None)
         if agent is not None:
             agent.resume(reload=True)
+
+    # ------------------------------------------------------------------
+    # Background cloud sync (local-mode auto-pull + outbox adapter)
+    # ------------------------------------------------------------------
+    def _init_cloud_agent(self, db_path, sync_background) -> None:
+        """Create the background agent when cloud sync is configured.
+
+        Auto-enabled only for the default ``data/databases`` registry (so
+        tests, temp registries and ``--db`` single-file mode stay offline
+        unless the caller opts in with ``sync_background=True``).
+        """
+        if db_path is not None and sync_background is None:
+            return
+        if sync_background is False:
+            return
+        try:
+            is_default = (Path(self.registry.base_dir).resolve()
+                          == self._default_databases_dir())
+        except Exception:
+            is_default = False
+        if sync_background is None and not is_default:
+            return
+        cs = self.cloud_api
+        try:
+            cfg = cs.load_cloud_config(getattr(self, "cloud_config_path", None))
+        except Exception:
+            return
+        if not getattr(cfg, "configured", False):
+            return
+        try:
+            self.cloud_agent = ca_mod.CloudAgent(
+                self.registry, cfg,
+                pull_interval=self._cloud_interval,
+                emit=self._cloud_events.put)
+        except Exception:
+            self.cloud_agent = None
+
+    def _poll_cloud_events(self) -> None:
+        if getattr(self, "_db_closed", False):
+            return
+        try:
+            while True:
+                ev = self._cloud_events.get_nowait()
+                self._handle_cloud_event(ev)
+        except queue.Empty:
+            pass
+
+    def _handle_cloud_event(self, ev) -> None:
+        if not isinstance(ev, dict):
+            return
+        kind = ev.get("type")
+        if kind == "log":
+            self._log(str(ev.get("text") or ""))
+            return
+        if kind == "status":
+            text = str(ev.get("text") or "")
+            self.cloud_status_text = text
+            if hasattr(self, "cloud_status_label"):
+                self.cloud_status_label.setText(text)
+            return
+        if kind == "refresh":
+            try:
+                self._refresh_db_choices()
+                self._refresh_category_choices()
+                current = self._current_slug()
+                slugs = ev.get("slugs") or []
+                if ev.get("all") or not slugs or current in slugs:
+                    self.refresh_list(prefer_code=self.selected_code())
+                else:
+                    self.update_stats()
+            except Exception:
+                pass
+
+    def _stop_cloud_agent(self) -> None:
+        try:
+            self._cloud_poll_timer.stop()
+        except Exception:
+            pass
+        agent = getattr(self, "cloud_agent", None)
+        if agent is not None:
+            try:
+                agent.stop(timeout=1.5)
+            except Exception:
+                pass
+
+    def _exit_cloud_merge(self) -> None:
+        """Merge local additions into the cloud additively when closing."""
+        if getattr(self, "live_mode", False):
+            return
+        try:
+            try:
+                is_default = (Path(self.registry.base_dir).resolve()
+                              == self._default_databases_dir())
+            except Exception:
+                is_default = False
+            if not is_default:
+                return
+            cs = self.cloud_api
+            cfg = cs.load_cloud_config(getattr(self, "cloud_config_path", None))
+            merge_fn = getattr(cs, "merge_catalogs", None)
+            if not (getattr(cfg, "configured", False) and callable(merge_fn)):
+                return
+
+            def work():
+                try:
+                    merge_fn(self.registry, cfg)
+                except Exception:
+                    pass
+
+            t = threading.Thread(target=work, daemon=True, name="exit-cloud-merge")
+            t.start()
+            t.join(timeout=4.0)
+        except Exception:
+            pass
 
     def _reopen_db_after_sync(self, preferred: str | None = None):
         """Close/reopen the active SQLite database after a cloud sync."""
@@ -1244,8 +1408,8 @@ class InventoryMainWindow(QMainWindow):
             for name in ("new_db_btn", "edit_db_btn", "sync_btn", "live_btn",
                          "audit_btn", "inventory_audit_btn", "anomalies_btn",
                          "undo_btn", "dq_btn", "copos_populate_btn",
-                         "add_cat_btn", "manage_cat_btn", "manual_add_btn",
-                         "details_btn"):
+                         "move_to_btn", "add_cat_btn", "manage_cat_btn",
+                         "manual_add_btn", "details_btn"):
                 widget = getattr(self, name, None)
                 if widget is not None:
                     widget.setEnabled(False)
@@ -2174,6 +2338,7 @@ class InventoryMainWindow(QMainWindow):
     # ------------------------------------------------------------------
     def refresh_list(self, prefer_code: str | None = None,
                      keep_codes: list[str] | None = None) -> list[dict]:
+        self._close_inline_category_editor()
         if self._is_all_databases():
             if not self._all_rows:
                 self._all_rows = self._collect_all_database_rows()
@@ -2276,6 +2441,10 @@ class InventoryMainWindow(QMainWindow):
             self.table_cat_combo.setEnabled(bool(codes) and write_ok)
             if hasattr(self, "discontinued_check"):
                 self.discontinued_check.setEnabled(bool(codes) and write_ok)
+        if hasattr(self, "move_to_btn"):
+            self.move_to_btn.setEnabled(
+                bool(codes) and write_ok
+                and self._workflow_perm("canEditProductMetadata", True))
 
     def _sync_selected_controls(self) -> None:
         if self._is_all_databases():
@@ -2343,11 +2512,114 @@ class InventoryMainWindow(QMainWindow):
         self.model.headerDataChanged.emit(Qt.Orientation.Horizontal, 0,
                                           max(0, len(self.columns) - 1))
 
+    def _column_index(self, key: str) -> int:
+        for i, col in enumerate(getattr(self, "columns", [])):
+            if col.key == key:
+                return i
+        return -1
+
+    def _on_table_clicked(self, index) -> None:
+        """Single click on the Category cell opens the inline dropdown."""
+        if index is None or not getattr(index, "isValid", lambda: False)():
+            return
+        if self._is_all_databases():
+            return
+        col = index.column()
+        if not (0 <= col < len(self.columns)) or self.columns[col].key != "category":
+            self._close_inline_category_editor()
+            return
+        if not self._workflow_write_allowed():
+            return
+        row = self.model.row_at(index.row())
+        code = row.get("upc") if row else None
+        if not code:
+            return
+        self.table.selectRow(index.row())
+        self._open_inline_category_editor(code)
+
     def _on_row_double_clicked(self, index) -> None:
-        if index is not None and index.isValid():
-            row = self.model.row_at(index.row())
-            if row and row.get("upc"):
-                self.show_details(row["upc"])
+        if index is None or not index.isValid():
+            return
+        row = self.model.row_at(index.row())
+        if not row:
+            return
+        if self._is_all_databases():
+            if row.get("upc"):
+                self.show_details(row.get("upc"))
+            return
+        col = index.column()
+        if 0 <= col < len(self.columns) and self.columns[col].key == "category":
+            if not self._workflow_write_allowed():
+                return
+            code = row.get("upc")
+            if code and self._cat_editor is None:
+                self.table.selectRow(index.row())
+                self._open_inline_category_editor(code)
+            return
+        if row.get("upc"):
+            self.show_details(row["upc"])
+
+    def _close_inline_category_editor(self) -> None:
+        editor = getattr(self, "_cat_editor", None)
+        if editor is not None:
+            self._cat_editor = None
+            self._cat_editor_index = None
+            self._cat_editor_code = None
+            try:
+                editor.hide()
+                editor.setParent(None)
+                editor.deleteLater()
+            except Exception:
+                pass
+
+    def _open_inline_category_editor(self, code: str):
+        """Overlay a category dropdown on the Category cell of a row."""
+        if self._guard_all_databases("edit categories"):
+            return None
+        if not self._workflow_write_ok("edit categories"):
+            return None
+        self._close_inline_category_editor()
+        row = self.db.get(code)
+        if not row:
+            return None
+        col = self._column_index("category")
+        if col < 0:
+            return None
+        r_idx = self.model.index_of_key(code)
+        if r_idx is None or r_idx < 0:
+            return None
+        index = self.model.index(r_idx, col)
+        if not index.isValid():
+            return None
+        combo = InlineCategoryCombo(self.table)
+        combo.addItem("")
+        combo.addItems(list(self.category_reg.list_categories()))
+        cat = row.get("category") or ""
+        pos = combo.findText(cat)
+        combo.setCurrentIndex(pos if pos >= 0 else 0)
+
+        def close() -> None:
+            if getattr(self, "_cat_editor", None) is combo:
+                self._close_inline_category_editor()
+
+        def commit() -> None:
+            chosen = combo.currentText().strip()
+            close()
+            self.set_category_for_code(code, chosen)
+
+        combo.activated.connect(lambda _i: commit())
+        combo.escaped.connect(close)
+        self._cat_editor = combo
+        self._cat_editor_index = index
+        self._cat_editor_code = code
+        self.table.setIndexWidget(index, combo)
+        self.table.scrollTo(index)
+        QTimer.singleShot(0, lambda: combo.setFocus()
+                          if getattr(self, "_cat_editor", None) is combo else None)
+        return combo
+
+    def _refresh_table_category_choices(self) -> list[str]:
+        return self._refresh_category_choices()
 
     # ------------------------------------------------------------------
     # Scan handling / lookup provider
@@ -2686,12 +2958,62 @@ class InventoryMainWindow(QMainWindow):
     def _apply_category_from_selection(self) -> None:
         if self._guard_all_databases("edit categories"):
             return
-        code = self.selected_code()
-        if not code:
+        codes = self.selected_codes()
+        if not codes:
+            self._log("Select a product row first.")
             return
         category = self.table_cat_combo.currentText().strip()
+        self.set_category_for_codes(codes, category)
+
+    def set_category_for_codes(self, codes: list[str], category: str) -> int:
+        """Validate + save a category for one or more selected rows."""
+        if self._guard_all_databases("edit categories"):
+            return 0
+        if not self._workflow_write_ok("edit categories"):
+            return 0
+        codes = list(codes or [])
+        if not codes:
+            return 0
+        category = (category or "").strip()
         if category:
-            self.set_category_for_code(code, category)
+            match = next((c for c in self.category_reg.list_categories()
+                          if c.lower() == category.lower()), None)
+            if match is None:
+                self._log(f"Invalid category {category!r}; not saved")
+                self._sync_selected_controls()
+                return 0
+            category = match
+        changed = 0
+        failures: list[tuple[str, str]] = []
+        for code in codes:
+            row = self.db.get(code)
+            if not row:
+                continue
+            if (row.get("category") or "") == category:
+                continue
+            try:
+                self.db.update_fields(code, {"category": category})
+                changed += 1
+            except Exception as exc:
+                failures.append((code, str(exc)))
+        shown = category or "(no category)"
+        if changed and len(codes) == 1:
+            self._log(f"{codes[0]}: moved to category {shown}")
+        elif changed:
+            noun = "product" if changed == 1 else "products"
+            self._log(f"Moved {changed} selected {noun} to category {shown}.")
+        elif len(codes) == 1:
+            self._log(f"{codes[0]}: already in category {shown}.")
+        if failures:
+            detail = ", ".join(f"{c} ({r})" for c, r in failures[:6])
+            self._log(f"Category update failed for {len(failures)} product(s): {detail}")
+        self._refresh_keep_selection(codes, prefer=codes[0] if codes else None)
+        return changed
+
+    def _refresh_keep_selection(self, codes: list[str],
+                                prefer: str | None = None) -> None:
+        self.refresh_list(prefer_code=prefer or (codes[0] if codes else None),
+                          keep_codes=list(codes) if len(codes) > 1 else None)
 
     def set_discontinued(self, codes: list[str], value) -> int:
         if self._guard_all_databases("edit products"):
@@ -2720,6 +3042,126 @@ class InventoryMainWindow(QMainWindow):
         if not codes:
             return
         self.set_discontinued(codes, 1 if checked else 0)
+
+    # ------------------------------------------------------------------
+    # Move to: bulk move selected products to another aisle database
+    # ------------------------------------------------------------------
+    def _move_selected_database(self):
+        if self._guard_all_databases("move products"):
+            return None
+        if not self._workflow_guard("move products", "canEditProductMetadata"):
+            return None
+        codes = self.selected_codes()
+        if not codes:
+            self._log("Select at least one product row first.")
+            return None
+        current_slug = self._current_slug()
+        labels = [lbl for lbl in self.registry.list_labels()
+                  if idb.slugify(lbl) != current_slug]
+        if not labels:
+            self._log("No other aisle database exists yet — create one with "
+                      "Edit databases first.")
+            return None
+        dlg = MoveToDatabaseDialog(self, self.label, labels, codes)
+        if dlg.exec():
+            self.move_selected_to_database(dlg.result, codes)
+        return dlg
+
+    def move_selected_to_database(self, target_label: str,
+                                  codes: list[str] | None = None) -> dict:
+        """Move selected rows from the current aisle DB to another aisle DB."""
+        if self._guard_all_databases("move products"):
+            return {"moved": 0, "failed": 0,
+                    "errors": ["All databases is a read-only view"]}
+        codes = list(codes if codes is not None else self.selected_codes())
+        if not codes:
+            self._log("Select at least one product row first.")
+            return {"moved": 0, "failed": 0, "errors": ["No products selected"]}
+        current_slug = self._current_slug()
+        target_slug = idb.slugify(target_label)
+        labels = self.registry.list_labels()
+        target_match = next((lbl for lbl in labels
+                             if idb.slugify(lbl) == target_slug), None)
+        if not target_match or target_slug == current_slug:
+            msg = f"Choose another existing aisle database (not '{self.label}')."
+            self._log(msg)
+            return {"moved": 0, "failed": len(codes), "errors": [msg]}
+        moved: list[str] = []
+        errors: list[str] = []
+        if self.live_mode:
+            cfg = getattr(self, "_live_cfg", None)
+            if cfg is None:
+                msg = "Cloud settings missing for Live Mode move."
+                self._log(msg)
+                return {"moved": 0, "failed": len(codes), "errors": [msg]}
+            cs = self.cloud_api
+            for code in codes:
+                row = self.db.get(code)
+                if row is None:
+                    errors.append(f"{code}: not found")
+                    continue
+                path = (f"/api/inventory/products/"
+                        f"{urllib.parse.quote(code, safe='')}/move"
+                        f"?db={urllib.parse.quote(current_slug, safe='')}")
+                payload = {"from_db": current_slug, "to_db": target_slug,
+                           "base_rev": int(row.get("rev") or 0),
+                           "op_id": self._live_op_id("move")}
+                try:
+                    data = cs.live_request(cfg, "POST", path, payload, timeout=20)
+                    prod = (data or {}).get("product")
+                    if prod:
+                        self._mirror_import(target_slug, prod)
+                    idb.InventoryDB.delete(self.db, code, history=False)
+                    moved.append(code)
+                except Exception as exc:
+                    errors.append(f"{code}: {exc}")
+            if moved:
+                self._log(f"Moved {len(moved)} product(s) from '{self.label}' "
+                          f"to '{target_match}' (live).")
+            for err in errors[:6]:
+                self._log(f"Move failed for {err}")
+            self.refresh_list(prefer_code=moved[0] if moved else None)
+            return {"moved": len(moved), "failed": len(errors), "errors": errors}
+        agent = getattr(self, "cloud_agent", None)
+        if agent is not None and not self.registry.exists(target_match):
+            msg = f"Destination database '{target_match}' is unavailable locally."
+            self._log(msg)
+            return {"moved": 0, "failed": len(codes), "errors": [msg]}
+        dest_db = self.registry.open(target_match)
+        try:
+            for code in codes:
+                row = self.db.get(code)
+                if row is None:
+                    errors.append(f"{code}: not found")
+                    continue
+                try:
+                    idb.move_product_to_database(self.db, dest_db, code)
+                except Exception as exc:
+                    errors.append(f"{code}: {exc}")
+                    continue
+                moved.append(code)
+                if agent is not None:
+                    try:
+                        agent.enqueue_move(
+                            current_slug, target_slug, code,
+                            base_rev=int(row.get("rev") or 0))
+                    except Exception as exc:
+                        self._log(f"Queued cloud move failed for {code}: {exc}")
+        finally:
+            try:
+                dest_db.close()
+            except Exception:
+                pass
+        if moved:
+            self._log(f"Moved {len(moved)} product(s) from '{self.label}' "
+                      f"to '{target_match}'.")
+            self.refresh_list(prefer_code=moved[0] if moved else None)
+        if errors:
+            for err in errors[:6]:
+                self._log(f"Move failed for {err}")
+            if len(errors) > 6:
+                self._log(f"… {len(errors) - 6} more move failure(s).")
+        return {"moved": len(moved), "failed": len(errors), "errors": errors}
 
     # ------------------------------------------------------------------
     # Audit catalog mode
@@ -3176,11 +3618,18 @@ class InventoryMainWindow(QMainWindow):
                 if not fields:
                     skipped += 1
                     continue
+                before = {k: row.get(k) for k in fields}
                 try:
                     updated = db.update_fields(upc, fields)
                     if updated is None:
                         skipped += 1
                         continue
+                    if not is_current and getattr(self, "cloud_agent", None) is not None:
+                        agent = self.cloud_agent
+                        try:
+                            agent.enqueue_edit(slug, upc, fields, base_fields=before)
+                        except Exception as exc:
+                            errors.append(f"{upc}: queued cloud edit failed: {exc}")
                     applied_rows += 1
                     applied_fields += len(fields)
                     if is_current:
@@ -3390,16 +3839,12 @@ class InventoryMainWindow(QMainWindow):
         except Exception:
             pass
         self._shutdown_lookup_queue()
-        agent = getattr(self, "cloud_agent", None)
-        if agent is not None:
-            try:
-                agent.stop(timeout=1.5)
-            except Exception:
-                pass
+        self._stop_cloud_agent()
         try:
             self.db.close()
         except Exception:
             pass
+        self._exit_cloud_merge()
 
     def closeEvent(self, event) -> None:  # noqa: N802 (Qt naming)
         app = QApplication.instance()

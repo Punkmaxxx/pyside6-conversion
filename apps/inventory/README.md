@@ -237,22 +237,16 @@ via the SQLite backup API; upstream files are opened read-only):
 | All databases read-only view + guards | `scanner_app.py` all-databases section | `apps/inventory/app.py` `_is_all_databases` / `_collect_all_database_rows` / controls |
 | Background per-DB lookup queue + resume/status | `scanner_app.py` `_queue_worker` / `_resume_pending_lookups` | `apps/inventory/app.py` queue worker/QTimer/status |
 | Product details GS1 + image + thumbnail | `scanner_app.py` `DetailPopover` | `apps/inventory/dialogs.py` `ProductDetailsDialog` |
+| **Move to:** bulk move to another aisle DB | `scanner_app.py` `_move_selected_database` / `move_selected_to_database` | `apps/inventory/app.py` + `dialogs.MoveToDatabaseDialog` (Live Mode + `enqueue_move`) |
+| Inline category cell editor + multi-select category combo | `scanner_app.py` `_open_inline_category_editor` / `_set_category_for_codes` | `apps/inventory/app.py` `InlineCategoryCombo` overlay + `set_category_for_codes` |
+| Local-mode CloudAgent + exit merge + DQ cloud enqueue | `scanner_app.py` `_init_cloud_agent` / `_handle_cloud_event` / `prepare_close` | `apps/inventory/app.py` `_init_cloud_agent`/`_poll_cloud_events`/`_exit_cloud_merge` |
 
 ## Remaining deliberate gaps
 
-- Background `cloud_agent` auto-pull/outbox and exit-time merge are not ported;
-  Sync Data runs manually, Live Mode is synchronous (cloud calls are injectable),
-  and `_cloud_pause_for_manual` / `_cloud_resume_after_manual` /
-  `_stop_cloud_agent` hooks plus guarded `cloud_agent.enqueue_lookup` /
-  `enqueue_category_rename` / `enqueue_category_delete` forwarding are in place
-  for a future agent.
 - Online lookups and product-image thumbnail fetches require opt-in (`--online`,
   or injecting `lookup_provider` / `fetch_image`); offline remains the default
   and tests stay network-free. The lookup provider is a single pluggable callable
   rather than upstream `lookup_chain` unless `--online` is passed.
-- The toolbar **Move to:** bulk-database-move button and inline table category
-  editor are not ported (Data quality's move duplicate/fill/move-to-aisle flows,
-  category dropdown for selected row, and details/dialogs are).
 - No `--shot` screenshot helper and no packaging (handled by the slim/stack
   monorepos).
 
@@ -273,7 +267,9 @@ via the SQLite backup API; upstream files are opened read-only):
   `DEFAULT_CLOUD_URL`, `load_cloud_config`, `save_cloud_config`,
   `push_local_additions`, `pull_cloud_additions`, `merge_catalogs`,
   `wipe_local_refresh`, `summarize_result`, `export_cloud_inventory`,
-  `live_refresh_mirror`, `live_request`
+  `live_refresh_mirror`, `live_request`, `local_db_path`
+- `cloud_agent.CloudAgent` (background pull/outbox thread, `enqueue_*`
+  methods), `cloud_agent.SyncedInventoryDB` (current local-mode DB wrapper)
 
 ## Tests
 
@@ -283,17 +279,22 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s apps/inventor
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover -s tests -p 'test_workflow_ui.py' -v
 ```
 
-Result: **apps/inventory 161 tests — OK** (Qt offscreen, tempfile
+Result: **apps/inventory 174 tests — OK** (Qt offscreen, tempfile
 databases/config/session paths, fakes for workflow client / cloud ops /
 lookup provider / fetchers, no network, no real store data) and **workflow UI
 14 tests — OK**. The inventory suite includes 49 app/core tests, 20
 workflow tools, 18 CoPOS populate, 16 category management, 20 data quality UI,
-plus 38 parity-wave tests covering wired tool actions/guards/window reuse,
+38 parity-wave tests covering wired tool actions/guards/window reuse,
 All databases view (rows/search/sort/stats/guards/disabled controls/export/
 exit/workflow filtering), the background lookup queue (queue status, dedupe,
 persisted resume/cleanup, FIFO + retries/backoff, cross-DB prefix apply,
 delete/clear/rename cancellation, found/error/GS1 logs, re-lookup/cloud agent
-enqueue, clean shutdown), and product details GS1/image/thumbnail actions.
+enqueue, clean shutdown), and product details GS1/image/thumbnail actions, plus
+13 port-gaps tests covering Move to: bulk move (dialog/service/Live Mode/cloud
+enqueue/guards), inline category editor (single/double click, Escape, commit,
+all-databases block, multi-select combo), and CloudAgent wiring (agent
+init/wrap/start/stop, event log/status/refresh/poll, exit merge, DQ cloud edit
+enqueue).
 
 ## File map
 
@@ -307,7 +308,7 @@ enqueue, clean shutdown), and product details GS1/image/thumbnail actions.
 | `dialogs.py` | Product details (GS1/image/thumbnail), Edit databases, Audit inventory override, Undo history, Audit anomalies, Manual add, legacy simplified Data quality |
 | `cloud_ui.py` | `SyncDataDialog`, `LiveConflictDialog`, `LiveInventoryDB` |
 | `models.py` | Table columns, row tints/tags, sort/filter helpers, anomaly/DQ rows, deep-link/args builders |
-| `bridge.py` | Loads upstream `inventory_db`, `data_quality`, `spoilage_bridge`, `workflow_client`, `cloud_sync` via `suiteqt.upstream` |
+| `bridge.py` | Loads upstream `inventory_db`, `data_quality`, `spoilage_bridge`, `workflow_client`, `cloud_sync`, `cloud_agent` via `suiteqt.upstream` |
 | `prepare_demo.py` | Optional SQLite-backup copy of sibling upstream DBs into git-ignored `data/` |
 | `tests/test_inventory_port.py` | 49 offscreen app/core/workflow/sync/live tests |
 | `tests/test_workflow_tools.py` | 20 offscreen tests |
@@ -315,6 +316,7 @@ enqueue, clean shutdown), and product details GS1/image/thumbnail actions.
 | `tests/test_category_manage_port.py` | 16 offscreen tests |
 | `tests/test_dq_ui.py` | 20 offscreen tests |
 | `tests/test_parity_wave.py` | 38 offscreen parity-wave tests (tools/all-view/queue/details) |
+| `tests/test_port_gaps.py` | 13 offscreen tests (Move to: move, inline category editor, CloudAgent, DQ cloud enqueue) |
 | `../../tests/test_workflow_ui.py` | 14 offscreen tests for `suiteqt.workflow_ui` |
 | `run.sh` | Launcher wrapper |
 | `.gitignore` | Ignores `data/` and caches |

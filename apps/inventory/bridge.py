@@ -21,6 +21,7 @@ from suiteqt.upstream import add_repo  # noqa: E402
 
 UPSTREAM_DIR = add_repo("inventory")
 
+import cloud_agent  # noqa: E402
 import cloud_sync  # noqa: E402
 import data_quality as dq  # noqa: E402
 import inventory_db as idb  # noqa: E402
@@ -29,5 +30,5 @@ import workflow_client  # noqa: E402
 
 __all__ = [
     "HERE", "REPO", "UPSTREAM_DIR", "dq", "idb", "spoilage_bridge",
-    "cloud_sync", "workflow_client",
+    "cloud_sync", "cloud_agent", "workflow_client",
 ]

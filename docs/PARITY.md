@@ -7,8 +7,8 @@ PySide6 6.12.1, upstream repos clean/untouched.
 
 1. **Reuse, don't rewrite.** Each port imports the original pure-Python data /
    logic modules from its sibling upstream repo and replaces only the Tk UI, so
-   the upstream suites (inventory 171, spoilage 47, copos-sim 42, copos-bridge
-   50+1) remain the logic regression guard.
+   the upstream suites (inventory 171, spoilage 57, copos-sim 42, copos-bridge
+   55+1 = 56) remain the logic regression guard.
 2. **UI-outcome parity tests.** Port tests drive real window/dialog methods and
    compare against direct upstream API calls: generated CoPOS files byte-for-byte
    (when no port-level overrides), DB rows after scans/tenders/imports/amends,
@@ -31,13 +31,15 @@ PySide6 6.12.1, upstream repos clean/untouched.
 | Shared workflow UI | `tests -p test_workflow_ui.py` | 14/14 OK |
 | Integration | `tests -p test_integration.py` | 4/4 OK |
 | Spoilage port | `apps/spoilage/tests` | 42/42 OK |
-| Inventory port | `apps/inventory/tests` | 161/161 OK |
+| Inventory port | `apps/inventory/tests` | 174/174 OK |
 | CoPOS simulator port | `apps/copos_sim/tests` | 33/33 OK |
 | CoPOS bridge port | `apps/copos_bridge/tests` | 34/34 OK |
-| **Total** | `./scripts/run_tests.sh` | **306/306 OK** |
+| **Total** | `./scripts/run_tests.sh` | **319/319 OK** |
 
 Inventory test breakdown: 49 core app + 20 workflow_tools + 18
-copos_populate_qt + 16 category_manage + 20 dq_ui + 38 parity_wave.
+copos_populate_qt + 16 category_manage + 20 dq_ui + 38 parity_wave + 13
+port_gaps (Move to: bulk move, inline category cell editor, CloudAgent wiring/
+exit merge, DQ cloud edit enqueue).
 
 ## Spoilage Tracker (`apps/spoilage`, 42 tests) — parity complete
 
@@ -58,7 +60,7 @@ email + auto/pull sync; config-state startup logs; closeEvent shutdown sync.
 Residual: none functional beyond the port's injectable/local config defaults
 (documented in `apps/spoilage/README.md`).
 
-## Barcode Inventory (`apps/inventory`, 161 tests)
+## Barcode Inventory (`apps/inventory`, 174 tests)
 
 Implemented & verified: registry/database dropdown/New + Edit databases dialog
 (reorder/copy/rename/clear/delete, Default protected); **All databases**
@@ -77,21 +79,28 @@ price batches window, category changes window, CoPOS populate dialog (+ pure
 helper parity), manage categories (usage counts, rename across DBs, delete
 guards, dialog), full data-quality UI (duplicates/keeper fill/move/remove,
 missing fields, GS1, cross-aisle + injected-external enrichment previews,
-recheck never overwrites), export CSV/JSON, workflow UI/permissions/badge/
-guards, Sync Data dialog (4 modes/config/worker/wipe confirm/logs/reopen), Live
-Mode (`LiveInventoryDB`, conflict dialog keep/force/retry, mirror registry,
-polling refresh, exit restore).
+recheck never overwrites, cloud edit enqueue for other DBs), export CSV/JSON,
+workflow UI/permissions/badge/guards, Sync Data dialog (4 modes/config/worker/
+wipe confirm/logs/reopen), Live Mode (`LiveInventoryDB`, conflict dialog
+keep/force/retry, mirror registry, polling refresh, exit restore).
+**Gap closure:** toolbar **Move to:** bulk move dialog + service
+(`move_selected_to_database` local + Live Mode request + `cloud_agent.enqueue_move`
++ destination duplicate/unknown/same refusal + all-databases/workflow guards);
+**inline Category cell editor** (single click / double click on Category cell
+shows a category dropdown; Escape cancels; selection commits via
+`set_category_for_code`) plus multi-select quick category combo
+(`set_category_for_codes`, blank clears); local-mode **CloudAgent** wiring
+(`_init_cloud_agent` auto-enabled only for the default registry or explicit
+`sync_background=True`, `SyncedInventoryDB` wrapper via `_open_label_db`,
+200 ms event poll timer for log/status/refresh events + header cloud status,
+`_stop_cloud_agent`, additive exit merge `_exit_cloud_merge` under
+`cloud_sync.merge_catalogs` when configured/default).
 
 Remaining gaps for handoff:
-- **CloudAgent local-mode background sync/outbox/exit merge** not wired (manual
-  Sync Data + Live Mode done; category/move/cloud enqueue hooks guarded).
-- Upstream toolbar **"Move to:" bulk move** and **inline table category cell
-  editor** not ported.
 - Online lookup and image fetching are opt-in (`--online` / injected
   provider/`fetch_image`); offline default.
-- DQ apply path uses existing `app.apply_data_quality_proposals`; adopting
-  `dq_ui.apply_proposals_fallback` cloud-enqueue parity may accompany CloudAgent
-  wiring. See `apps/inventory/README.md`.
+- No `--shot` screenshot helper / packaging here (handled by monorepos). See
+  `apps/inventory/README.md`.
 
 ## CoPOS Simulator (`apps/copos_sim`, 33 tests) — audit complete
 
@@ -139,5 +148,5 @@ overrides (ignored by upstream when unset → byte parity).
 
 ```bash
 cd pyside6-conversion
-./scripts/run_tests.sh          # all 306 tests, offscreen
+./scripts/run_tests.sh          # all 319 tests, offscreen
 ```

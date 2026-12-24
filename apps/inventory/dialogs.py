@@ -1539,8 +1539,48 @@ class DataQualityDialog(BaseDialog):
         return product
 
 
+class MoveToDatabaseDialog(BaseDialog):
+    """Move the selected products from the current aisle database to another."""
+
+    def __init__(self, parent, source_label: str, labels, codes):
+        super().__init__(parent, "Move to another aisle database")
+        self.source_label = source_label
+        self.labels = list(labels)
+        self.codes = list(codes)
+        self.setMinimumWidth(540)
+        noun = "product" if len(self.codes) == 1 else "products"
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(20, 16, 20, 16)
+        outer.setSpacing(8)
+        outer.addWidget(label(
+            f"Move {len(self.codes)} selected {noun} from '{source_label}' "
+            "to another aisle database:", "bigPrompt", wrap=True))
+        self.combo = QComboBox()
+        self.combo.addItems(self.labels)
+        outer.addWidget(self.combo)
+        preview = ", ".join(self.codes[:6]) + (" …" if len(self.codes) > 6 else "")
+        outer.addWidget(label(f"Selected: {preview}", "muted", wrap=True))
+        outer.addWidget(label(
+            "Moves the selected products out of this database and into the chosen "
+            "aisle database; existing categories/prices/stock are preserved. "
+            "A UPC already active in the destination is refused.", "muted", wrap=True))
+        self.err_label = label("", "error", wrap=True)
+        outer.addWidget(self.err_label)
+        self.move_btn = button("Move selected", self._submit, "primary")
+        cancel = button("Cancel", self.reject)
+        outer.addLayout(button_row(cancel, self.move_btn, stretch=True))
+
+    def _submit(self) -> None:
+        chosen = self.combo.currentText().strip()
+        if not chosen:
+            self.err_label.setText("Choose a destination aisle database.")
+            return
+        self.result = chosen
+        self.accept()
+
+
 __all__ = [
-    "ProductDetailsDialog", "EditDatabasesDialog", "InventoryAuditDialog",
-    "UndoHistoryDialog", "AuditAnomaliesDialog", "ManualAddDialog",
-    "DataQualityDialog",
+    "ProductDetailsDialog", "EditDatabasesDialog", "MoveToDatabaseDialog",
+    "InventoryAuditDialog", "UndoHistoryDialog", "AuditAnomaliesDialog",
+    "ManualAddDialog", "DataQualityDialog",
 ]

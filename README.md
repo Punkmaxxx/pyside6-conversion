@@ -5,28 +5,29 @@ Staging repo for porting the Grocery Suite desktop apps from Tkinter to
 UIs in `apps/` while **reusing the untouched upstream data/logic modules
 read-only** — no existing repo is modified, forked, or synced from here.
 
-> Repo: `github.com/Punkmaxxx/pyside6-conversion` (private staging; flip
-> visibility when ready). License: AGPL-3.0-or-later.
+> Repo: `github.com/Punkmaxxx/pyside6-conversion` (public). License:
+> AGPL-3.0-or-later.
 
 ## Current status (verified December 23, 2026)
 
 | App | Port | Upstream data layer (read-only) | Tests |
 |---|---|---|---|
 | Spoilage Tracker | `apps/spoilage/` | `../spoilage-tracker` (`spoilage_db`, `inventory_parity`, `spoilage_mail`, `spoilage_sync`, `workflow_client`) | **42/42** |
-| Barcode Inventory scanner | `apps/inventory/` | `../barcode-inventory` (`inventory_db`, `data_quality`, `spoilage_bridge`, `workflow_client`, `cloud_sync`) | **161/161** |
+| Barcode Inventory scanner | `apps/inventory/` | `../barcode-inventory` (`inventory_db`, `data_quality`, `spoilage_bridge`, `workflow_client`, `cloud_sync`, `cloud_agent`) | **174/174** |
 | CoPOS terminal simulator | `apps/copos_sim/` | `../copos-sim` (`copos_sim_db`, `copos_sources`) | **33/33** |
 | CoPOS file bridge | `apps/copos_bridge/` | `../copos-bridge` (`translator`, `normalize`, `copos_formats`, `store`, `backups`, optional `copos_amend`) | **34/34** |
 | Shared framework + workflow UI | `suiteqt/` → `tests/` | — | **32/32** (18 framework + 14 workflow UI) |
 | Cross-app integration | `tests/test_integration.py` | all four ports chained end-to-end | **4/4** |
-| **Total** | | | **306/306 passing** |
+| **Total** | | | **319/319 passing** |
 
 Every suite runs headless (`QT_QPA_PLATFORM=offscreen`) against synthetic temp
 SQLite fixtures — no real store data, no network calls, no secrets. All four
 upstream repos remain clean/unchanged.
 
 Git history: `ef9352b` initial ports → `442dacb` parity wave 1 → `bca2d39`
-wave 2a modules → latest `Parity wave 2b` (inventory app-core wiring + all-databases
-+ lookup queue + image/GS1 details). See `git log`.
+wave 2a modules → `b990259` wave 2b (inventory app-core wiring + all-databases
++ lookup queue + image/GS1 details + Move to / inline category editor /
+CloudAgent wiring). See `git log`.
 
 ## Quick start
 
@@ -38,7 +39,7 @@ cd pyside6-conversion
 ./run.sh copos-sim              # blue-screen terminal simulator (use --demo to seed)
 ./run.sh copos-bridge           # Export → CoPOS / Import ← CoPOS / Amend CoPOS DB tabs
 
-./scripts/run_tests.sh          # all 306 tests offscreen
+./scripts/run_tests.sh          # all 319 tests offscreen
 ```
 
 Each app accepts `--help` for DB/path flags. The shared venv `.venv/` (Python
@@ -66,10 +67,15 @@ Upstream repos are found as siblings of this folder; override with env
   queue (per-DB FIFO, resume, queue status label, retries), product details with
   image/GS1 actions + optional thumbnail, details/edit/manual add/delete, undo,
   Audit catalog + 3-stage Audit inventory override (spoilage dated stock + deep
-  link), CoPOS populate, manage categories rename/delete, price batches,
-  category changes, full data-quality & enrichment UI (duplicates/missing/GS1,
-  cross-aisle + external previews), shared workflow UI/permissions, Sync Data
-  dialog, Live Mode/LiveInventoryDB, export CSV/JSON.
+  link), **Move to:** bulk move to another aisle DB (dialog + Live Mode +
+  cloud move enqueue), **inline Category cell editor** (single/double click
+  dropdown, Escape cancels) and multi-select quick category combo, CoPOS
+  populate, manage categories rename/delete, price batches, category changes,
+  full data-quality & enrichment UI (duplicates/missing/GS1, cross-aisle +
+  external previews, cloud edit enqueue), shared workflow UI/permissions,
+  Sync Data dialog, Live Mode/LiveInventoryDB, local-mode **CloudAgent**
+  background pull/outbox wiring + event status/refresh + exit merge, export
+  CSV/JSON.
 - **`apps/copos_sim/`** — CoPOS blue-screen terminal simulator parity: source
   switch (read/write CoPOS ⇄ read-only App), menus/command prompt, register
   (ring/qty/price override/tenders/return/void/price check), items CRUD/search/
@@ -83,19 +89,14 @@ Upstream repos are found as siblings of this folder; override with env
 
 ## Remaining gaps (handoff)
 
-- **Inventory local-mode CloudAgent** outbox/background auto-sync + exit merge
-  not wired (manual Sync Data + Live Mode done; guarded enqueue hooks exist for
-  categories/moves/cloud items).
-- Upstream inventory toolbar **"Move to:" bulk move** and **inline table
-  category cell editor** not ported.
 - Online lookup / image fetch are **opt-in** (`--online` or injected
   provider/`fetch_image`); default is offline/safe.
 - CoPOS bridge: desktop-local only (no cloud path); depends on local-WIP
   `copos_amend.py` (tab disables if absent). CoPOS sim deliberate deviations are
   documented in `apps/copos_sim/README.md` (native dialogs covered via methods,
   price-override input extra, layout approximations).
-- Packaging/screenshot helpers and porting the ports back into upstream repos /
-  monorepos are next (see `docs/PORTING.md`).
+- No `--shot` screenshot helper; packaging and porting the ports back into
+  upstream repos / monorepos are next (see `docs/PORTING.md`).
 
 ## Parity & integration verification
 
