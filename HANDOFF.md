@@ -43,7 +43,12 @@ desktop typography now follows GNOME font family/point size/text-scaling).
 
 ## Port-back landed (2026-12-24)
 
-- Latest UI parity wave commits: `barcode-inventory` `0d661f1`,
+- Latest workflow polish commits: `barcode-inventory` `ec1d479`,
+  `spoilage-tracker` `f23b200`, `copos-sim` `9815094`, `copos-bridge`
+  `6ae3e3c`; suites **172 + 183 + 45**, **58 + 48 + 45**, **42 + 37 + 45**,
+  **56 + 39 + 45**. Monorepos synced: `grocerystack` `9a0c96a`,
+  `groceryslim` `abbc28b`.
+- Earlier UI parity wave commits: `barcode-inventory` `0d661f1`,
   `spoilage-tracker` `9440a94`, `copos-sim` `dfb4d34`, `copos-bridge`
   `ec88fea`; suites **172 + 179 + 40**, **58 + 45 + 40**, **42 + 35 + 40**,
   **56 + 37 + 40**. Monorepos synced: `grocerystack` `bc79d73`,
