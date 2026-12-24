@@ -4,27 +4,35 @@ These are capabilities that become cheap or newly possible once the apps are on
 Qt 6 — proposed for **after** the initial parity ports are integrated. Ranked by
 effort vs payoff; all are pure-Python/PySide6 with no new service dependencies.
 
+**Implemented (2026-12-24):** 1 status pills, 2 window/search/sort/quick-filter/
+recent persistence via QSettings, 3 Ctrl+F/F5/Esc + visible match counts, 4
+Columns menu/reorder/sticky column, 5 copy cell/row/selection, 6 toasts, 9
+drag-drop CoPOS files onto Bridge Import, 10 unsaved-changes guard + Enter/Esc,
+12 quick-filter chips on inventory/spoilage, 13 keyboard-first shortcuts
+(F2/Delete/Ctrl+Z/Ctrl+E), 19 Recent databases menu, 25 Health & diagnostics
+dialog. Remaining ideas below are available for the next wave.
+
 ## Quick wins (hours each, high payoff)
 
-1. **Per-cell status pills / delegates everywhere** (already built in
+1. ✅ **Per-cell status pills / delegates everywhere** (already built in
    `suiteqt.widgets.StatusPillDelegate` and the spoilage/expiry table). Tk's
    Treeview can only color whole rows; Qt lets us render proper chips for
    `OK / LOW / OUT`, `Expired / Today / Tomorrow`, lookup states, audit marks,
    and sync status. Roll out to inventory + CoPOS screens.
-2. **Remember window state & column layout** with `QSettings`: window size,
+2. ✅ **Remember window state & column layout** with `QSettings`: window size,
    splitter positions, hidden/visible columns, sort column/order, selected aisle,
    last search. Small hit that makes the apps feel professional; per-user
    settings on Windows/Linux automatically.
-3. **Live search with visible match counts + `Ctrl+F` focus shortcut**, plus
+3. ✅ **Live search with visible match counts + `Ctrl+F` focus shortcut**, plus
    `F5` refresh, `Esc` clear. A shortcut cheat-sheet footer or first-run tip
    could list the keyboard-first flow (scanners are keyboard devices).
-4. **Column show/hide + drag reorder + sticky left column** via
+4. ✅ **Column show/hide + drag reorder + sticky left column** via
    `QHeaderView.setSectionsMovable` + a small "Columns" menu (persisted with
    QSettings). Long product tables benefit immediately.
-5. **Copy cell / copy row / copy selection** (`Ctrl+C` with
+5. ✅ **Copy cell / copy row / copy selection** (`Ctrl+C` with
    `QTableView` selection model; context menu "Copy UPC", "Copy row as TSV")
    — warehouse staff paste numbers into notes/tickets all day.
-6. **Non-blocking toast/snackbar notifications** (a small `QStatusBar` message
+6. ✅ **Non-blocking toast/snackbar notifications** (a small `QStatusBar` message
    helper or frameless `QLabel` overlay) for "Saved 3 units", "Synced",
    "Invalid GTIN" instead of only the activity log; keeps the log for audit
    detail while the screen gives instant feedback.
@@ -35,11 +43,11 @@ effort vs payoff; all are pure-Python/PySide6 with no new service dependencies.
 8. **High-DPI ready** (Qt 6 automatic). Just ensure icons/screenshots use SVG
    or `@2x` assets; helps the Windows port immediately (no manual scaling hacks
    as in Tk).
-9. **CSV drag-and-drop import/export targets** (`setAcceptDrops(True)` on the
+9. ✅ **CSV drag-and-drop import/export targets** (`setAcceptDrops(True)` on the
    table/cards): drop a CoPOS file or exported CSV to open the relevant Import/
    preview flow. Very natural for the CoPOS bridge (Import tab) and inventory
    data-quality fixes.
-10. **Unsaved-changes guard** in dialogs (`QMessageBox` on reject when fields
+10. ✅ **Unsaved-changes guard** in dialogs (`QMessageBox` on reject when fields
     changed) + `Enter` submits, `Escape` cancels consistently across all
     dialogs.
 
@@ -49,11 +57,11 @@ effort vs payoff; all are pure-Python/PySide6 with no new service dependencies.
     "Throw away selected", "Export selected", "Set category", "Archive
     discontinued" actions; inventory + spoilage + CoPOS items all benefit.
     Qt's selection model gives us ranges/Ctrl-click for free.
-12. **Saved filter views / quick chips** above tables: e.g. spoilage chips
+12. ✅ **Saved filter views / quick chips** above tables: e.g. spoilage chips
     `Expiring ≤3d`, `Expired`, `Backstock only`, `Mine`; inventory chips
     `Missing lookup info`, `Low stock`, `Discontinued`, per-aisle. Stored in
     QSettings; one click instead of typing search strings.
-13. **Keyboard-first power layer**: `F2` edit, `Delete` with confirm,
+13. ✅ **Keyboard-first power layer**: `F2` edit, `Delete` with confirm,
     `Ctrl+Z` undo (wire to existing `edit_history` / `undo_history_entries`),
     `Ctrl+E` export, `Alt+1..n` switch aisle tabs. A `QShortcut` table is
     little code and scanner workflows become much faster.
@@ -76,7 +84,7 @@ effort vs payoff; all are pure-Python/PySide6 with no new service dependencies.
 18. **Print-to-PDF / report preview**: `QTextDocument` + `QPrinter` (Qt's
     printing works on Windows too) for the expiring report, audit sheets, and
     export summaries — replacing "copy to clipboard and paste elsewhere".
-19. **Recent files / databases menu** for inventory (`QMenu` + QSettings):
+19. ✅ **Recent files / databases menu** for inventory (`QMenu` + QSettings):
     reopen the last aisles/DBs quickly, with missing-path prompts.
 20. **Settings dialog** (shared `suiteqt` Preferences dialog): theme
     light/dark/system, table font size, default aisle, auto-refresh interval,
@@ -101,7 +109,7 @@ effort vs payoff; all are pure-Python/PySide6 with no new service dependencies.
 24. **Crash-safe session restore**: `QSettings` + autosave draft state for
     long inventory checks / import previews (e.g. unfinished inventory-check
     lots) so an accidental close doesn't lose counted lots.
-25. **Telemetry-free local diagnostics page**: a "Health" dialog showing DB
+25. ✅ **Telemetry-free local diagnostics page**: a "Health" dialog showing DB
     paths, schema revisions, reference DB counts, last sync/email result, and a
     copy button for support (mirrors the Tk apps' log lines) — invaluable for
     store troubleshooting and packaging.

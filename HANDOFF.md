@@ -1,6 +1,6 @@
 # Handoff — PySide6 conversion repo
 
-State as of 2026-12-24 (parity gaps closed; 336 tests green; port-back and
+State as of 2026-12-24 (parity gaps closed; 352 tests green; port-back and
 monorepo sync landed; Linux `.deb` 0.2.0 packaging landed; Windows deferred;
 desktop typography now follows GNOME font family/point size/text-scaling).
 
@@ -11,9 +11,12 @@ desktop typography now follows GNOME font family/point size/text-scaling).
   `SUITEQT_UI_FONT`/`SUITEQT_MONO_FONT`/`SUITEQT_FONT_PT`/`SUITEQT_FONT_SCALE`),
   models, widgets, `tableview.py` (Columns menu + QSettings persistence,
   frozen first column, table copy/context menu, toasts), `layouts.py`
-  (`FlowLayout` responsive toolbar wrapping), scan burst filter, dialogs,
-  QThread workers, full workflow UI (login/inbox/tasks/activity/users/access
-  log), upstream repo loader. Inventory main toolbar is compact: discontinued
+  (`FlowLayout` responsive toolbar wrapping), `prefs.py` (QSettings window
+  state/search/sort/quick-filter persistence), `shortcuts.py` (Ctrl+F/F5/Esc
+  search shortcuts + keyboard power layer + cheat sheet), dialogs (BaseDialog
+  unsaved-change guard + DiagnosticsDialog), scan burst filter, QThread
+  workers, full workflow UI (login/inbox/tasks/activity/users/access log),
+  upstream repo loader. Inventory main toolbar is compact: discontinued
   only in edit dialog, no qty +/-1 or Tools dropdown, search/category/
   re-lookup/delete share one row, all tools direct buttons; tables use
   per-cell Status pills, Columns ▾ menus, sticky first column, Ctrl+C/copy
@@ -22,18 +25,18 @@ desktop typography now follows GNOME font family/point size/text-scaling).
 - Four ports under `apps/` reuse upstream data modules read-only (never modify
   `../barcode-inventory`, `../spoilage-tracker`, `../copos-sim`,
   `../copos-bridge`):
-  - `apps/spoilage/` — 45 tests; parity complete (workflow perms/UI, recipients
+  - `apps/spoilage/` — 48 tests; parity complete (workflow perms/UI, recipients
     cloud schedule, email/sync workers, scheduler, final sync, stock parity).
-  - `apps/inventory/` — 179 tests; registry, All databases view, background
+  - `apps/inventory/` — 183 tests; registry, All databases view, background
     lookup queue + resume/status, details with image/GS1, undo, audit catalog +
     inventory override, Move to: bulk move to another aisle DB, inline Category
     cell editor + multi-select category combo, price batches, category changes,
     CoPOS populate, manage categories, full data-quality UI (+ cloud edit
     enqueue), workflow, Sync Data, Live Mode, local-mode CloudAgent event/status/
     refresh wiring + exit merge.
-  - `apps/copos_sim/` — 35 tests; parity audit complete (blue terminal UI).
-  - `apps/copos_bridge/` — 37 tests; parity audit complete incl. XLSX test + click-sort tables + atomic Amend status.
-- `tests/` — 40 tests: suite framework (22), shared workflow UI (14),
+  - `apps/copos_sim/` — 37 tests; parity audit complete (blue terminal UI).
+  - `apps/copos_bridge/` — 39 tests; parity audit complete incl. XLSX test + click-sort tables + atomic Amend status + drag-drop Import/help.
+- `tests/` — 45 tests: suite framework (27), shared workflow UI (14),
   cross-app integration (4 via `tests/_helpers/port_ops.py`).
 - Docs: `README.md`, `docs/PORTING.md` (merge-back/packaging plan),
   `docs/PARITY.md` (matrix + gaps), `docs/GUI_FEATURE_IDEAS.md`.
