@@ -80,7 +80,7 @@ via the SQLite backup API; upstream files are opened read-only):
 - **Product table**: columns `UPC/EAN, Product, Brand, Category, Size, SRP,
   Cost, Qty, Database` with upstream sort semantics (case-insensitive text,
   numeric qty/srp/cost); all dropdown controls (QComboBox pickers + menu
-  buttons) show one congruent QSS triangle arrow (native menu indicator hidden,
+  buttons) show one congruent bundled arrow image (native menu indicator hidden,
   literal `▾` stripped, `hasMenu` padding); amber not-found tint unless `manually_populated=1`;
   unknown (not found + not manually populated) rows are **hidden by default**
   and isolated via **Product ▾ → Show not found products (N)** or the
