@@ -15,7 +15,9 @@ Latest polish: shared button QSS compacted (`0.84×` base font, weight 400,
 primary 500, 4×9px padding) so dialog labels fit; Product Details renders
 `Save & close` literally; staged details/GS1 fixes synced; suites now
 **375/375** (inventory 189, spoilage 53, copos_sim 39, copos_bridge 40,
-shared+integration 54).
+shared+integration 54). Staged `copos_populate_qt.py` mirrors the PLU suffix
+cross-check note; sibling upstream web tests are now **122/122** (zero-padded
+PLU lookup/plan/amend fallback).
 
 ## What is done
 

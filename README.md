@@ -52,7 +52,7 @@ collapsible Activity Log (**Hide log / Show log**, persisted in QSettings) in
 inventory, spoilage and bridge.
 
 Monorepos synced and audited: `grocerystack` (all four apps, all Qt suites plus
-web 119/119); `groceryslim` (POS-free: CoPOS populate excluded, POS-free
+web 122/122); `groceryslim` (POS-free: CoPOS populate excluded, POS-free
 overrides under `slim-overrides/`, Qt suites 169 inventory + 53 spoilage + 53
 suiteqt, slim web 93/93; packaging 13 + 10 tests). Packaged-install path env
 overrides are shared with upstream (`BARCODE_DB_DIR`, `BARCODE_SYNC_CONFIG`,
