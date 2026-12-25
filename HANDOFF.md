@@ -9,6 +9,9 @@ dark-mode contrast, compact spoilage header, and collapsible activity logs).
 Audit update: ported upstream spoilage UTC waste-trend fix (evening
 throw-aways count on the local calendar day) and the shared
 ScannerBurstFilter duplicate-input regression test; suites now **374/374**.
+Latest polish: shared button QSS compacted (`0.84×` base font, weight 400,
+primary 500, 4×9px padding) so dialog labels fit; Product Details renders
+`Save & close` literally; suites remain **374/374**.
 
 ## What is done
 
