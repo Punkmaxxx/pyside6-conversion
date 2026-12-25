@@ -128,8 +128,11 @@ Upstream repos are found as siblings of this folder; override with env
 
 ## Remaining gaps (handoff)
 
-- Online lookup / image fetch are **opt-in** (`--online` or injected
-  provider/`fetch_image`); default is offline/safe.
+- Online lookup is the **default** for the CLI (matching legacy Tk); `--offline`
+  disables network lookups, and injected `lookup_provider` / `fetch_image` keep
+  tests network-free. Online product-image fetch is wired when offline is not
+  forced. The Qt header renders pending lookups as a teal `Lookup queue:
+  <Database> — N pending` pill with per-aisle tooltip counts.
 - CoPOS bridge: desktop-local only (no cloud path); depends on local-WIP
   `copos_amend.py` (tab disables if absent). CoPOS sim deliberate deviations are
   documented in `apps/copos_sim/README.md` (native dialogs covered via methods,

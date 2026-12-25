@@ -17,7 +17,9 @@ primary 500, 4×9px padding) so dialog labels fit; Product Details renders
 **375/375** (inventory 189, spoilage 53, copos_sim 39, copos_bridge 40,
 shared+integration 54). Staged `copos_populate_qt.py` mirrors the PLU suffix
 cross-check note; sibling upstream web tests are now **122/122** (zero-padded
-PLU lookup/plan/amend fallback).
+PLU lookup/plan/amend fallback). Inventory CLI now defaults to online lookup
+(matching Tk; `--offline` opt-out) and the header lookup queue renders as a teal
+pill (`Lookup queue: <Database> — N pending`) with aisle breakdown tooltip.
 
 ## What is done
 

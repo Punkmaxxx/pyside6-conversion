@@ -39,8 +39,10 @@ CLI flags:
                        Audit inventory dated-stock comparison
 --copos-db PATH        optional CoPOS sim SQLite store for Populate from CoPOS
                        (default: local copos-sim.db copy/read-only fallback)
---offline              offline mode — default true; no network lookups
---online               opt-in: use the upstream online lookup chain
+--offline              force offline mode (no network lookups); online lookup
+                       is the default matching the legacy Tk app
+--online               use the upstream online lookup chain (default; kept
+                       for compatibility)
 --workflow-session PATH  workflow session cache file (default:
                        apps/inventory/data/workflow-session.json, git-ignored)
 --cloud-config PATH    cloud sync config file (default:
@@ -93,8 +95,8 @@ via the SQLite backup API; upstream files are opened read-only):
   `QDesktopServices`; app passes `open_url_callback`/legacy
   `open_link_callback`). Optional thumbnail (180 px `QPixmap`, no Pillow) only
   when `fetch_image` is supplied (`dialogs.default_fetch_image` is the opt-in
-  urllib User-Agent fetcher, wired only with `--online`; tests inject fake
-  bytes/QPixmap or leave `fetch_image=None` so no network is touched).
+  urllib User-Agent fetcher, wired when online mode is active; tests inject
+  fake bytes/QPixmap or leave `fetch_image=None` so no network is touched).
 - **Manual add product dialog**: create a row by hand with stock split defaults
   (blank shelf/back derives shelf=quantity, back=0); duplicate UPC refused.
 - **Undo history dialog**: last 10 edits for the desktop user from
@@ -243,10 +245,10 @@ via the SQLite backup API; upstream files are opened read-only):
 
 ## Remaining deliberate gaps
 
-- Online lookups and product-image thumbnail fetches require opt-in (`--online`,
-  or injecting `lookup_provider` / `fetch_image`); offline remains the default
-  and tests stay network-free. The lookup provider is a single pluggable callable
-  rather than upstream `lookup_chain` unless `--online` is passed.
+- Online lookups are the CLI default (`--offline` forces no-network mode;
+  `--online` remains accepted); tests inject `lookup_provider` / `fetch_image`
+  and stay network-free. The lookup provider is a single pluggable callable
+  over upstream `lookup_chain` when online.
 - No `--shot` screenshot helper and no packaging (handled by the slim/stack
   monorepos).
 
@@ -254,7 +256,7 @@ via the SQLite backup API; upstream files are opened read-only):
 
 - `inventory_db.InventoryDB`, `DatabaseRegistry`, `CategoryRegistry`,
   `coerce_flag_safe`, `csv_safe`, `is_valid_gtin`, `normalize_code`,
-  `slugify`, `display_label`, `lookup_chain` (only opt-in `--online`),
+  `slugify`, `display_label`, `lookup_chain` (default online; `--offline` disables),
   `ALL_FIELDS`, `EDITABLE_FIELDS`, `MAX_QUANTITY`, `DEFAULT_CATEGORIES`
 - `data_quality.analyze_products`, `build_cross_aisle_preview`,
   `recheck_proposal`
