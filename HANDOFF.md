@@ -1,6 +1,6 @@
 # Handoff — PySide6 conversion repo
 
-State as of 2026-12-24 (parity gaps closed; **375 tests green**; port-back and
+State as of 2026-12-24 (parity gaps closed; **376 tests green**; port-back and
 monorepo sync landed; Linux `.deb` 0.2.1 packaging landed; Windows deferred;
 desktop typography now follows GNOME font family/point size/text-scaling;
 latest GUI waves add bulk actions, expiry dashboard, inline edits, compact
@@ -10,16 +10,20 @@ modern-minimal Graphite + Teal palette/QSS, wrapping dialog action rows,
 grouped Product Details actions, and regular-weight compact button typography).
 Audit update: ported upstream spoilage UTC waste-trend fix (evening
 throw-aways count on the local calendar day) and the shared
-ScannerBurstFilter duplicate-input regression test; suites now **375/375**.
+ScannerBurstFilter duplicate-input regression test; suites now **376/376**.
 Latest polish: shared button QSS compacted (`0.84×` base font, weight 400,
 primary 500, 4×9px padding) so dialog labels fit; Product Details renders
 `Save & close` literally; staged details/GS1 fixes synced; suites now
-**375/375** (inventory 189, spoilage 53, copos_sim 39, copos_bridge 40,
+**376/376** (inventory 190, spoilage 53, copos_sim 39, copos_bridge 40,
 shared+integration 54). Staged `copos_populate_qt.py` mirrors the PLU suffix
 cross-check note; sibling upstream web tests are now **122/122** (zero-padded
 PLU lookup/plan/amend fallback). Inventory CLI now defaults to online lookup
 (matching Tk; `--offline` opt-out) and the header lookup queue renders as a teal
 pill (`Lookup queue: <Database> — N pending`) with aisle breakdown tooltip.
+Latest: unknown/not-found products are hidden from the normal inventory view
+and isolated via Product ▾ **Show not found products (N)** or the **Not found
+(N)** quick-filter chip (same toggle in web `/inventory/`), with unknown rows
+sorted after identified rows; tests now **376/376** (inventory 190).
 
 ## What is done
 
@@ -50,7 +54,7 @@ pill (`Lookup queue: <Database> — N pending`) with aisle breakdown tooltip.
     cloud schedule, email/sync workers, scheduler, final sync, stock parity)
     plus painted expiry dashboard cards, multi-select bulk actions, inline
     settings dialog, compact two-row header, collapsible activity log.
-  - `apps/inventory/` — 189 tests; registry, All databases view, background
+  - `apps/inventory/` — 190 tests; registry, All databases view, background
     lookup queue + resume/status, details with image/GS1, undo, audit catalog +
     inventory override, Move to: bulk move to another aisle DB, inline Category
     cell editor + multi-select category combo, inline SRP/Cost/Qty editing,

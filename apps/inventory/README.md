@@ -72,17 +72,21 @@ via the SQLite backup API; upstream files are opened read-only):
   rename/delete; deleting the current database switches away first).
 - **Scanning** through the scan entry (`Return` / Add) and keyboard-wedge
   bursts via `suiteqt.scan.ScannerBurstFilter`; pluggable lookup provider
-  interface (`lookup_provider(code) -> info, hits`). Default provider is an
-  offline stub returning `not_found`, so tests and normal use never hit the
-  network. Existing `found` rows increment quantity (`record_scan`); unknown
-  codes are saved immediately as `not_found` and queued for the background
-  lookup worker (see **Lookup queue** below).
+  interface (`lookup_provider(code) -> info, hits`). The CLI uses the online
+  lookup chain by default (`--offline` disables network; tests inject an offline
+  stub / provider). Existing `found` rows increment quantity (`record_scan`);
+  unknown codes are saved immediately as `not_found` and queued for the
+  background lookup worker (see **Lookup queue** below).
 - **Product table**: columns `UPC/EAN, Product, Brand, Category, Size, SRP,
   Cost, Qty, Database` with upstream sort semantics (case-insensitive text,
   numeric qty/srp/cost); amber not-found tint unless `manually_populated=1`;
-  `DISCONTINUED · ` title prefix; discontinued rows stay in the database;
-  Audit catalog green (new) / orange (unscanned) highlights; search filter;
-  double-click opens details.
+  unknown (not found + not manually populated) rows are **hidden by default**
+  and isolated via **Product ▾ → Show not found products (N)** or the
+  **Not found (N)** quick-filter chip (in-flight scans and Audit catalog mode
+  stay visible); unknown rows always sort after identified/manual rows so blank
+  titles never top the sort; `DISCONTINUED · ` title prefix; discontinued rows
+  stay in the database; Audit catalog green (new) / orange (unscanned)
+  highlights; search filter; double-click opens details.
 - **Product details dialog** (DetailPopover equivalent): all upstream editable
   fields (title, brand, vendor, category preset combo, size, GPC category,
   image URL, SRP, cost, shelf stock, back stock, quantity on hand, discontinued,
