@@ -20,10 +20,15 @@ cross-check note; sibling upstream web tests are now **122/122** (zero-padded
 PLU lookup/plan/amend fallback). Inventory CLI now defaults to online lookup
 (matching Tk; `--offline` opt-out) and the header lookup queue renders as a teal
 pill (`Lookup queue: <Database> — N pending`) with aisle breakdown tooltip.
+Latest: manually populated rows (`manually_populated` truthy) count as
+identified even when `lookup_status` is `not_found`, aligned with the Not found
+classification across desktop SQL/all-databases stats, Missing info filter, and
+web `/inventory/` server + client stats (web **123/123**, shell v57); staging
+tests now **377/377** (inventory 191).
 Latest: unknown/not-found products are hidden from the normal inventory view
 and isolated via Product ▾ **Show not found products (N)** or the **Not found
 (N)** quick-filter chip (same toggle in web `/inventory/`), with unknown rows
-sorted after identified rows; tests now **376/376** (inventory 190).
+sorted after identified rows; tests now **377/377** (inventory 191).
 Dropdown indicators: shared `suiteqt.theme` paints one congruent triangular arrow
 for every `QComboBox::down-arrow` and `menu_button`/Columns `::menu-indicator`
 using bundled `suiteqt/assets/arrow-down-{light,dark}.png` images (native
