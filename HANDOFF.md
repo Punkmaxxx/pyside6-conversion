@@ -24,6 +24,10 @@ Latest: unknown/not-found products are hidden from the normal inventory view
 and isolated via Product ▾ **Show not found products (N)** or the **Not found
 (N)** quick-filter chip (same toggle in web `/inventory/`), with unknown rows
 sorted after identified rows; tests now **376/376** (inventory 190).
+Dropdown indicators: shared `suiteqt.theme` paints one congruent QSS triangle
+for every `QComboBox::down-arrow` and `menu_button`/Columns `::menu-indicator`
+(native indicator hidden; literal `▾` stripped by `menu_button()`); tests
+suiteqt **54/54**, inventory Qt **190/190**, staging **376/376**.
 
 ## What is done
 

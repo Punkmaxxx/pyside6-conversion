@@ -11,7 +11,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
@@ -907,7 +907,14 @@ class ThemePreferencesNewKitTests(unittest.TestCase):
 
         btn, menu = menu_button("Tools ▾", tooltip="open tools")
         self.assertIs(btn.menu(), menu)
+        self.assertEqual(btn.text(), "Tools")
+        self.assertTrue(btn.property("hasMenu"))
         self.assertEqual(btn.toolTip(), "open tools")
+        qss = theme.build_qss()
+        self.assertIn("QComboBox::down-arrow", qss)
+        self.assertIn("QPushButton::menu-indicator", qss)
+        self.assertIn("QToolButton::menu-indicator", qss)
+        self.assertIn('QPushButton[hasMenu="true"]', qss)
         act = add_menu_action(menu, "Run", slot_with_optional,
                               tooltip="run it")
         act.setCheckable(True)
