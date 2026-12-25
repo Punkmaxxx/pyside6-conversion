@@ -1,11 +1,14 @@
 # Handoff — PySide6 conversion repo
 
-State as of 2026-12-24 (parity gaps closed; **373 tests green**; port-back and
+State as of 2026-12-24 (parity gaps closed; **374 tests green**; port-back and
 monorepo sync landed; Linux `.deb` 0.2.0 packaging landed; Windows deferred;
 desktop typography now follows GNOME font family/point size/text-scaling;
 latest GUI wave adds bulk actions, expiry dashboard, inline edits, compact
 dropdown toolbars, shared Settings dialog with dark/light/system theme, tuned
 dark-mode contrast, compact spoilage header, and collapsible activity logs).
+Audit update: ported upstream spoilage UTC waste-trend fix (evening
+throw-aways count on the local calendar day) and the shared
+ScannerBurstFilter duplicate-input regression test; suites now **374/374**.
 
 ## What is done
 
@@ -48,7 +51,7 @@ dark-mode contrast, compact spoilage header, and collapsible activity logs).
   - `apps/copos_sim/` — 39 tests; parity audit complete (blue terminal UI) plus
     item-list multi-select delete/CSV export.
   - `apps/copos_bridge/` — 40 tests; parity audit complete incl. XLSX test + click-sort tables + atomic Amend status + drag-drop Import/help + Settings dialog + collapsible activity log + theme-aware Amend banner.
-- `tests/` — 53 tests: suite framework (35), shared workflow UI (14),
+- `tests/` — 54 tests: suite framework (36), shared workflow UI (14),
   cross-app integration (4 via `tests/_helpers/port_ops.py`).
 - Docs: `README.md`, `docs/PORTING.md` (merge-back/packaging plan),
   `docs/PARITY.md` (matrix + gaps), `docs/GUI_FEATURE_IDEAS.md`.
