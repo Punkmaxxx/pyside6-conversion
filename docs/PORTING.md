@@ -102,7 +102,7 @@ port/packaging deferred until feature work is complete.
   pure logic is tested by calling methods directly (no `exec()` modal loops),
   plus real store/DB parity comparisons against direct upstream API calls.
 - Dialogs: `QDialog` with `result` attr, `_submit()`-style handlers callable in
-  tests; light macOS theme QSS from `suiteqt.theme` (CoPOS sim keeps its own
+  tests; modern-minimal Graphite + Teal QSS from `suiteqt.theme` (CoPOS sim keeps its own
   blue terminal QSS).
 - Data safety: defaults never write to real local databases; demo data comes
   from `prepare_demo.py` (SQLite backup copies, gitignored) or CLI `--db` /

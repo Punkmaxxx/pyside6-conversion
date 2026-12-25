@@ -56,7 +56,7 @@ via the SQLite backup API; upstream files are opened read-only):
 
 ## Implemented features
 
-- **Main window** (light macOS-inspired `suiteqt` theme): header with database
+- **Main window** (modern-minimal Graphite + Teal `suiteqt` theme): header with database
   label, audit-mode indicator and live stats line
   (`N products · M identified · U units on hand`); database dropdown + New
   database… + Edit databases…; toolbar; scan row; search row; quick category /

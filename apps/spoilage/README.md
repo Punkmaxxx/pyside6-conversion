@@ -2,7 +2,7 @@
 
 PySide6 (Qt 6 Widgets) port of the Spoilage Tracker desktop app. The real data
 layer is imported unchanged from `../spoilage-tracker` (`spoilage_db`,
-`inventory_parity`); only the UI layer is new. Light macOS-inspired theme is
+`inventory_parity`); only the UI layer is new. Graphite + Teal minimal theme is
 shared via `suiteqt.theme`.
 
 ## Run

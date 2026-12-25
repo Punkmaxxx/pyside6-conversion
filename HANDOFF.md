@@ -1,17 +1,21 @@
 # Handoff — PySide6 conversion repo
 
-State as of 2026-12-24 (parity gaps closed; **374 tests green**; port-back and
-monorepo sync landed; Linux `.deb` 0.2.0 packaging landed; Windows deferred;
+State as of 2026-12-24 (parity gaps closed; **375 tests green**; port-back and
+monorepo sync landed; Linux `.deb` 0.2.1 packaging landed; Windows deferred;
 desktop typography now follows GNOME font family/point size/text-scaling;
-latest GUI wave adds bulk actions, expiry dashboard, inline edits, compact
+latest GUI waves add bulk actions, expiry dashboard, inline edits, compact
 dropdown toolbars, shared Settings dialog with dark/light/system theme, tuned
-dark-mode contrast, compact spoilage header, and collapsible activity logs).
+dark-mode contrast, compact spoilage header, collapsible activity logs,
+modern-minimal Graphite + Teal palette/QSS, wrapping dialog action rows,
+grouped Product Details actions, and regular-weight compact button typography).
 Audit update: ported upstream spoilage UTC waste-trend fix (evening
 throw-aways count on the local calendar day) and the shared
-ScannerBurstFilter duplicate-input regression test; suites now **374/374**.
+ScannerBurstFilter duplicate-input regression test; suites now **375/375**.
 Latest polish: shared button QSS compacted (`0.84×` base font, weight 400,
 primary 500, 4×9px padding) so dialog labels fit; Product Details renders
-`Save & close` literally; suites remain **374/374**.
+`Save & close` literally; staged details/GS1 fixes synced; suites now
+**375/375** (inventory 189, spoilage 53, copos_sim 39, copos_bridge 40,
+shared+integration 54).
 
 ## What is done
 
@@ -42,7 +46,7 @@ primary 500, 4×9px padding) so dialog labels fit; Product Details renders
     cloud schedule, email/sync workers, scheduler, final sync, stock parity)
     plus painted expiry dashboard cards, multi-select bulk actions, inline
     settings dialog, compact two-row header, collapsible activity log.
-  - `apps/inventory/` — 188 tests; registry, All databases view, background
+  - `apps/inventory/` — 189 tests; registry, All databases view, background
     lookup queue + resume/status, details with image/GS1, undo, audit catalog +
     inventory override, Move to: bulk move to another aisle DB, inline Category
     cell editor + multi-select category combo, inline SRP/Cost/Qty editing,

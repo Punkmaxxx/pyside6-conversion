@@ -534,6 +534,13 @@ class InventoryMainWindow(QMainWindow):
         self.clear_discontinued_action = add_menu_action(
             product_menu, "Clear discontinued (selected)",
             self._clear_discontinued_selected)
+        self.mark_manually_populated_action = add_menu_action(
+            product_menu, "Mark manually populated (selected)",
+            self._mark_manually_populated_selected,
+            tooltip="Mark selected products as manually populated (hide Not found highlighting)")
+        self.clear_manually_populated_action = add_menu_action(
+            product_menu, "Clear manually populated (selected)",
+            self._clear_manually_populated_selected)
         self.export_btn = self.product_btn
         row1.addWidget(self.product_btn)
 
@@ -625,6 +632,8 @@ class InventoryMainWindow(QMainWindow):
         self.bulk_category_menu.aboutToShow.connect(self._rebuild_bulk_category_menu)
         bulk_menu.addAction(self.archive_discontinued_action)
         bulk_menu.addAction(self.clear_discontinued_action)
+        bulk_menu.addAction(self.mark_manually_populated_action)
+        bulk_menu.addAction(self.clear_manually_populated_action)
         bulk_menu.addSeparator()
         bulk_menu.addAction(self.export_selected_csv_action)
         bulk_menu.addAction(self.export_selected_json_action)
@@ -2203,10 +2212,10 @@ class InventoryMainWindow(QMainWindow):
         if hasattr(self.live_btn, "setStyleSheet"):
             if self.live_mode:
                 self.live_btn.setStyleSheet(
-                    f"background: {PAL['green']}; color: white; font-weight: 700;")
+                    f"background: {PAL['green']}; color: white; font-weight: 500;")
             else:
                 self.live_btn.setStyleSheet(
-                    f"color: {PAL['green']}; font-weight: 600;")
+                    f"color: {PAL['green']}; font-weight: 500;")
 
     def _live_show_conflict(self, data: dict) -> str:
         dlg = LiveConflictDialog(self, data)
@@ -2890,6 +2899,8 @@ class InventoryMainWindow(QMainWindow):
             ("Details…", self.show_selected_details, details_ok),
             ("Mark discontinued", self._archive_discontinued_selected, writable),
             ("Clear discontinued", self._clear_discontinued_selected, writable),
+            ("Mark manually populated", self._mark_manually_populated_selected, writable),
+            ("Clear manually populated", self._clear_manually_populated_selected, writable),
             ("Export selected as CSV…", lambda: self._export_selected_ui("csv"),
              export_ok),
             ("Export selected as JSON…", lambda: self._export_selected_ui("json"),
@@ -2920,7 +2931,9 @@ class InventoryMainWindow(QMainWindow):
         edit_ok = (bool(codes) and write_ok
                    and self._workflow_perm("canEditProductMetadata", True))
         for attr in ("archive_discontinued_action",
-                     "clear_discontinued_action"):
+                     "clear_discontinued_action",
+                     "mark_manually_populated_action",
+                     "clear_manually_populated_action"):
             act = getattr(self, attr, None)
             if act is not None:
                 act.setEnabled(edit_ok)
@@ -3572,6 +3585,58 @@ class InventoryMainWindow(QMainWindow):
             noun = "product" if updated == 1 else "products"
             self._log(f"Cleared discontinued on {updated} selected {noun}.")
             self._toast(f"Cleared discontinued on {updated} {noun}", "success")
+        return updated
+
+    def set_manually_populated(self, codes: list[str], value) -> int:
+        """Set the manually-populated flag on one or more products."""
+        if self._guard_all_databases("edit products"):
+            return 0
+        if not self._workflow_write_ok("edit products"):
+            return 0
+        flag = 1 if value else 0
+        updated = 0
+        for code in codes:
+            try:
+                row = self.db.update_fields(code, {"manually_populated": flag})
+            except ValueError:
+                continue
+            if row is not None:
+                updated += 1
+                self._log(f"{code}: manually populated {'yes' if flag else 'no'}")
+        if codes:
+            self.refresh_list(prefer_code=codes[0], keep_codes=codes)
+        return updated
+
+    def _mark_manually_populated_selected(self):
+        if self._guard_all_databases("edit products"):
+            return 0
+        if not self._workflow_write_ok("edit products"):
+            return 0
+        codes = self.selected_codes()
+        if not codes:
+            self._log("Select a product row first.")
+            return 0
+        updated = self.set_manually_populated(codes, 1)
+        if updated:
+            noun = "product" if updated == 1 else "products"
+            self._log(f"Marked {updated} selected {noun} manually populated.")
+            self._toast(f"Marked {updated} {noun} manually populated", "success")
+        return updated
+
+    def _clear_manually_populated_selected(self):
+        if self._guard_all_databases("edit products"):
+            return 0
+        if not self._workflow_write_ok("edit products"):
+            return 0
+        codes = self.selected_codes()
+        if not codes:
+            self._log("Select a product row first.")
+            return 0
+        updated = self.set_manually_populated(codes, 0)
+        if updated:
+            noun = "product" if updated == 1 else "products"
+            self._log(f"Cleared manually populated on {updated} selected {noun}.")
+            self._toast(f"Cleared manually populated on {updated} {noun}", "success")
         return updated
 
     def _rebuild_bulk_category_menu(self):
@@ -4381,21 +4446,15 @@ class InventoryMainWindow(QMainWindow):
         return open_copos_populate_dialog(self, copos_db=self.copos_db_path)
 
     def _handle_open_url(self, url):
-        """Open a URL via injected callback, legacy link callback, or browser."""
+        """Open an external URL via injected callback or the system browser.
+
+        Product image / GS1 links and data-quality GS1 Verified links must
+        never invoke the spoilage-check deep-link callback; that callback is
+        reserved for ``open_spoilage_check``.
+        """
         if callable(self.open_url_callback):
             try:
                 return self.open_url_callback(url)
-            except Exception:
-                pass
-        if callable(self.open_link_callback):
-            try:
-                return self.open_link_callback(url, {"link": url,
-                                                     "source": "external"})
-            except TypeError:
-                try:
-                    return self.open_link_callback(url)
-                except Exception:
-                    pass
             except Exception:
                 pass
         return QDesktopServices.openUrl(QUrl(str(url)))

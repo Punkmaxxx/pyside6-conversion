@@ -1,7 +1,7 @@
 # CoPOS Bridge — PySide6 port
 
 Desktop port of the upstream `copos-bridge` Tk application on the shared
-`suiteqt` light macOS theme.  All data conversion, SQLite access, backups and
+`suiteqt` modern-minimal Graphite + Teal theme.  All data conversion, SQLite access, backups and
 CoPOS file codecs come from the **unchanged upstream `copos-bridge` modules**
 (imported read-only through `suiteqt.upstream.add_repo("copos_bridge")`); this
 package only provides the PySide6 windows, tabs, dialogs and thin glue.
