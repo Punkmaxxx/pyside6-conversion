@@ -32,7 +32,7 @@ default to Qt while keeping `--legacy-tk` / `GROCERY_UI=tk` for one release:
 
 | Repo | Port package | Commit | Suites (data/Tk + Qt + suiteqt) |
 |---|---|---|---|
-| `barcode-inventory` | `inventory_qt/` | `7d21599` + GUI wave | 176 + 190 + 54 |
+| `barcode-inventory` | `inventory_qt/` | `7d21599` + GUI wave | 179 + 192 + 54 |
 | `spoilage-tracker` | `spoilage_qt/` | `8569774` + GUI wave | 58 + 53 + 54 |
 | `copos-sim` | `copos_sim_qt/` | `bd41f11` + GUI wave | 42 + 39 + 54 |
 | `copos-bridge` | `copos_bridge_qt/` | `9fea023` + GUI wave | 56 + 40 + 54 |
