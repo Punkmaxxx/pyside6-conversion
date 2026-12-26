@@ -20,11 +20,17 @@ cross-check note; sibling upstream web tests are now **122/122** (zero-padded
 PLU lookup/plan/amend fallback). Inventory CLI now defaults to online lookup
 (matching Tk; `--offline` opt-out) and the header lookup queue renders as a teal
 pill (`Lookup queue: <Database> — N pending`) with aisle breakdown tooltip.
+Latest: **Product ▾ → Edit quantity in bulk…** (`BulkQuantityDialog` spin box
+0–100,000,000, prefilled when rows match, extra `ask_bulk_quantity_confirm`
+dialog default No, `set_quantity` per row preserving shelf/back + undo/log);
+consistent QSpinBox up/down arrow assets (`arrow-up-{light,dark}.png`) and
+spin-button QSS; matching web modal/number input/window.confirm (web
+**123/123**, shell v58). Staging tests now **378/378** (inventory 192).
 Latest: manually populated rows (`manually_populated` truthy) count as
 identified even when `lookup_status` is `not_found`, aligned with the Not found
 classification across desktop SQL/all-databases stats, Missing info filter, and
-web `/inventory/` server + client stats (web **123/123**, shell v57); staging
-tests now **377/377** (inventory 191).
+web `/inventory/` server + client stats (web **123/123**, shell v58); staging
+tests now **378/378** (inventory 192).
 Latest: unknown/not-found products are hidden from the normal inventory view
 and isolated via Product ▾ **Show not found products (N)** or the **Not found
 (N)** quick-filter chip (same toggle in web `/inventory/`), with unknown rows
