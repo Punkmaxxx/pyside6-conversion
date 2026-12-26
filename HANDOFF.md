@@ -1,13 +1,27 @@
 # Handoff — PySide6 conversion repo
 
-State as of 2026-12-25 (parity gaps closed; **378 tests green**; port-back and
+State as of 2026-12-26 (parity gaps closed; **379 tests green**; port-back and
 monorepo sync landed; Linux `.deb` 0.2.1 packaging landed; Windows deferred;
 desktop typography now follows GNOME font family/point size/text-scaling;
-latest GUI waves add bulk actions, expiry dashboard, inline edits, compact
-dropdown toolbars, shared Settings dialog with dark/light/system theme, tuned
-dark-mode contrast, compact spoilage header, collapsible activity logs,
-modern-minimal Graphite + Teal palette/QSS, wrapping dialog action rows,
-grouped Product Details actions, and regular-weight compact button typography).
+latest GUI waves add inventory override → Spoilage Tracker stock parity
+(automatic dated-lot reconciliation + background D1 sync), bulk actions,
+expiry dashboard, inline edits, compact dropdown toolbars, shared Settings
+dialog with dark/light/system theme, tuned dark-mode contrast, compact
+spoilage header, collapsible activity logs, modern-minimal Graphite + Teal
+palette/QSS, wrapping dialog action rows, grouped Product Details actions, and
+regular-weight compact button typography). Latest parity wave:
+`InventoryMainWindow` now calls `spoilage_bridge.apply_inventory_override(s)`
+from every stock change (scans, qty +/−, inline/product edits, bulk/multi qty,
+Audit inventory override); the shared audit override updates local Spoilage
+Tracker lots immediately (dates/notes kept, FIFO decrease, latest-lot
+increase, placeholder lots dated `9999-12-31` only for untracked overrides)
+and falls back to the Spoilage check prompt only when the local store is
+unavailable/unwritable. New Qt test `test_audit_inventory_override_updates_
+spoilage_store`; integration scenario asserts no extra prompt and matching
+shelf 7/back 2/total 9 spoilage stock after override. Staging tests now
+**379/379** (inventory 193, spoilage 53, copos_sim 39, copos_bridge 40,
+shared 50 + integration 4); upstream Tk inventory **179/179**, spoilage
+**60/60**, upstream web **130/130**.
 Audit update: ported upstream spoilage UTC waste-trend fix (evening
 throw-aways count on the local calendar day) and the shared
 ScannerBurstFilter duplicate-input regression test; suites now **376/376**.

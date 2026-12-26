@@ -14,12 +14,12 @@ monorepos (2026-12-24). Staging remains the reference/regression baseline.
 | App | Port | Upstream data layer (read-only) | Tests |
 |---|---|---|---|
 | Spoilage Tracker | `apps/spoilage/` | `../spoilage-tracker` (`spoilage_db`, `inventory_parity`, `spoilage_mail`, `spoilage_sync`, `workflow_client`) | **53/53** |
-| Barcode Inventory scanner | `apps/inventory/` | `../barcode-inventory` (`inventory_db`, `data_quality`, `spoilage_bridge`, `workflow_client`, `cloud_sync`, `cloud_agent`) | **192/192** |
+| Barcode Inventory scanner | `apps/inventory/` | `../barcode-inventory` (`inventory_db`, `data_quality`, `spoilage_bridge`, `workflow_client`, `cloud_sync`, `cloud_agent`) | **193/193** |
 | CoPOS terminal simulator | `apps/copos_sim/` | `../copos-sim` (`copos_sim_db`, `copos_sources`) | **39/39** |
 | CoPOS file bridge | `apps/copos_bridge/` | `../copos-bridge` (`translator`, `normalize`, `copos_formats`, `store`, `backups`, optional `copos_amend`) | **40/40** |
 | Shared framework + workflow UI | `suiteqt/` → `tests/` | — | **50/50** (36 framework + 14 workflow UI) |
 | Cross-app integration | `tests/test_integration.py` | all four ports chained end-to-end | **4/4** |
-| **Total** | | | **378/378 passing** |
+| **Total** | | | **379/379 passing** |
 
 Every suite runs headless (`QT_QPA_PLATFORM=offscreen`) against synthetic temp
 SQLite fixtures — no real store data, no network calls, no secrets. The
@@ -32,8 +32,8 @@ default to Qt while keeping `--legacy-tk` / `GROCERY_UI=tk` for one release:
 
 | Repo | Port package | Commit | Suites (data/Tk + Qt + suiteqt) |
 |---|---|---|---|
-| `barcode-inventory` | `inventory_qt/` | `7d21599` + GUI wave | 179 + 192 + 54 |
-| `spoilage-tracker` | `spoilage_qt/` | `8569774` + GUI wave | 58 + 53 + 54 |
+| `barcode-inventory` | `inventory_qt/` | `7d21599` + GUI wave | 179 + 193 + 54 |
+| `spoilage-tracker` | `spoilage_qt/` | `8569774` + GUI wave | 60 + 53 + 54 |
 | `copos-sim` | `copos_sim_qt/` | `bd41f11` + GUI wave | 42 + 39 + 54 |
 | `copos-bridge` | `copos_bridge_qt/` | `9fea023` + GUI wave | 56 + 40 + 54 |
 
@@ -74,7 +74,7 @@ cd pyside6-conversion
 ./run.sh copos-sim              # blue-screen terminal simulator (use --demo to seed)
 ./run.sh copos-bridge           # Export → CoPOS / Import ← CoPOS / Amend CoPOS DB tabs
 
-./scripts/run_tests.sh          # all 378 tests offscreen
+./scripts/run_tests.sh          # all 379 tests offscreen
 ```
 
 Each app accepts `--help` for DB/path flags. The shared venv `.venv/` (Python
