@@ -1,6 +1,6 @@
 # Handoff — PySide6 conversion repo
 
-State as of 2026-12-24 (parity gaps closed; **376 tests green**; port-back and
+State as of 2026-12-25 (parity gaps closed; **378 tests green**; port-back and
 monorepo sync landed; Linux `.deb` 0.2.1 packaging landed; Windows deferred;
 desktop typography now follows GNOME font family/point size/text-scaling;
 latest GUI waves add bulk actions, expiry dashboard, inline edits, compact
@@ -22,7 +22,12 @@ PLU lookup/plan/amend fallback). Inventory CLI now defaults to online lookup
 pill (`Lookup queue: <Database> — N pending`) with aisle breakdown tooltip.
 Latest: **Product ▾ → Edit quantity in bulk…** (`BulkQuantityDialog` spin box
 0–100,000,000, prefilled when rows match, extra `ask_bulk_quantity_confirm`
-dialog default No, `set_quantity` per row preserving shelf/back + undo/log);
+dialog default No, `set_quantity` per row preserving shelf/back + undo/log),
+now delegating to `SyncedInventoryDB.set_many_quantities` on linked databases
+(one outbox save, unchanged quantities skipped) with desktop `CloudAgent`
+batch-flushing up to 40 `qty` ops per `POST /api/inventory/products/quantity-batch`
+request and yielding between batches when Sync Data pauses for manual sync;
+upstream Tk **179/179**, Qt **192/192**, staging **378/378**, web **126/126**;
 consistent QSpinBox up/down arrow assets (`arrow-up-{light,dark}.png`) and
 spin-button QSS; matching web modal/number input/window.confirm (web
 **123/123**, shell v58). Staging tests now **378/378** (inventory 192).
