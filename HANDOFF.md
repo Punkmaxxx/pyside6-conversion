@@ -25,7 +25,11 @@ shared 50 + integration 4); upstream Tk inventory **179/179**, spoilage
 audit toggle into **Audit lost tags** (known items marked seen; amber missing
 tags) and **Audit product catalog** (existing UPCs ignored; new UPCs added
 green), with the **Anomalies** dialog split into **Missing tags** and **New
-items** sections across Qt, Tk and web `/inventory/`.
+items** sections across Qt, Tk and web `/inventory/`. Follow-up: local Qt
+startup now clears saved quick filters when the restored filter set matches
+zero rows (previously a persisted **Not found** filter could open Bread or
+another aisle as an empty table); covered in
+`test_window_state_search_and_sort_persist_with_settings`.
 Audit update: ported upstream spoilage UTC waste-trend fix (evening
 throw-aways count on the local calendar day) and the shared
 ScannerBurstFilter duplicate-input regression test; suites now **376/376**.
