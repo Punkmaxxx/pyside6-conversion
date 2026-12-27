@@ -21,7 +21,11 @@ spoilage_store`; integration scenario asserts no extra prompt and matching
 shelf 7/back 2/total 9 spoilage stock after override. Staging tests now
 **379/379** (inventory 193, spoilage 53, copos_sim 39, copos_bridge 40,
 shared 50 + integration 4); upstream Tk inventory **179/179**, spoilage
-**60/60**, upstream web **130/130**.
+**60/60**, upstream web **130/130**. Latest inventory change splits the catalog
+audit toggle into **Audit lost tags** (known items marked seen; amber missing
+tags) and **Audit product catalog** (existing UPCs ignored; new UPCs added
+green), with the **Anomalies** dialog split into **Missing tags** and **New
+items** sections across Qt, Tk and web `/inventory/`.
 Audit update: ported upstream spoilage UTC waste-trend fix (evening
 throw-aways count on the local calendar day) and the shared
 ScannerBurstFilter duplicate-input regression test; suites now **376/376**.
@@ -89,9 +93,9 @@ indicator hidden; literal `▾` stripped by `menu_button()`); tests suiteqt
     cloud schedule, email/sync workers, scheduler, final sync, stock parity)
     plus painted expiry dashboard cards, multi-select bulk actions, inline
     settings dialog, compact two-row header, collapsible activity log.
-  - `apps/inventory/` — 190 tests; registry, All databases view, background
-    lookup queue + resume/status, details with image/GS1, undo, audit catalog +
-    inventory override, Move to: bulk move to another aisle DB, inline Category
+  - `apps/inventory/` — 193 tests; registry, All databases view, background
+    lookup queue + resume/status, details with image/GS1, undo, Audit lost tags +
+    Audit product catalog + split Anomalies dialog + inventory override, Move to: bulk move to another aisle DB, inline Category
     cell editor + multi-select category combo, inline SRP/Cost/Qty editing,
     bulk discontinued/export-selected/category actions, compact dropdown
     toolbar, settings dialog, collapsible activity log, price batches, category changes,

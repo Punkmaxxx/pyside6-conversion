@@ -73,7 +73,7 @@ retry up to 3, cross-DB result apply with `[Label]` prefix, queue status label
 single/multi/live/all-view, delete/clear/rename database cancellation);
 product details (fields, stock-split warning, CAS base_fields save, **GS1
 lookup + valid-image-URL button + optional injectable thumbnail**), manual add,
-delete/discontinued, undo history, Audit catalog marks/anomalies, 3-stage Audit
+delete/discontinued, undo history, Audit lost tags / Audit product catalog marks and split missing-tags/new-items anomalies, 3-stage Audit
 inventory override (spoilage `spoilage_bridge` dated stock + deep link/args),
 price batches window, category changes window, CoPOS populate dialog (+ pure
 helper parity), manage categories (usage counts, rename across DBs, delete

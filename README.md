@@ -105,7 +105,7 @@ Upstream repos are found as siblings of this folder; override with env
   databases, All databases read-only view, scan + background persisted lookup
   queue (per-DB FIFO, resume, queue status label, retries), product details with
   image/GS1 actions + optional thumbnail, details/edit/manual add/delete, undo,
-  Audit catalog + 3-stage Audit inventory override (spoilage dated stock + deep
+  Audit lost tags + Audit product catalog + 3-stage Audit inventory override (spoilage dated stock + deep
   link), **Move to:** bulk move to another aisle DB (dialog + Live Mode +
   cloud move enqueue), **inline Category cell editor** (single/double click
   dropdown, Escape cancels) and multi-select quick category combo, CoPOS
