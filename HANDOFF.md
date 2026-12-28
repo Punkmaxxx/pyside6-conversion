@@ -1,9 +1,12 @@
 # Handoff — PySide6 conversion repo
 
-State as of 2026-12-28 (parity gaps closed; **384 tests green**; port-back and
+State as of 2026-12-28 (parity gaps closed; **386 tests green**; port-back and
 monorepo sync landed; Linux `.deb` 0.2.1 packaging landed; Windows deferred;
 desktop typography now follows GNOME font family/point size/text-scaling;
-latest wave adds short-dated delivery warnings (red all-CAPS dialog), a
+latest wave adds the Spoilage Tracker **Trash can** (14-day soft-delete
+restore + automatic purge) and hidden **Thrown away (N)** filter (full
+thrown-away entries hidden by default like Barcode Inventory's Not found
+filter), plus short-dated delivery warnings (red all-CAPS dialog), a
 separate short-date red-flag section, and an urgent admin task with aisle; plus
 previous dual shelf/backstock delivery, negative stock exposure and CoPOS
 Bridge top-10 movement preview
@@ -25,9 +28,9 @@ and falls back to the Spoilage check prompt only when the local store is
 unavailable/unwritable. New Qt test `test_audit_inventory_override_updates_
 spoilage_store`; integration scenario asserts no extra prompt and matching
 shelf 7/back 2/total 9 spoilage stock after override. Staging tests now
-**384/384** (inventory 194, spoilage 57, copos_sim 39, copos_bridge 40,
+**386/386** (inventory 194, spoilage 59, copos_sim 39, copos_bridge 40,
 shared 50 + integration 4); upstream Tk inventory **179/179**, spoilage
-**66/66**, upstream web **144/144**. Latest inventory change splits the catalog
+**72/72**, upstream web **147/147**. Latest inventory change splits the catalog
 audit toggle into **Audit lost tags** (known items marked seen; amber missing
 tags) and **Audit product catalog** (existing UPCs ignored; new UPCs added
 green), with the **Anomalies** dialog split into **Missing tags** and **New
