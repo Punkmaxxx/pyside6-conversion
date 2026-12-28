@@ -1,9 +1,12 @@
 # Handoff — PySide6 conversion repo
 
-State as of 2026-12-26 (parity gaps closed; **379 tests green**; port-back and
+State as of 2026-12-27 (parity gaps closed; **380 tests green**; port-back and
 monorepo sync landed; Linux `.deb` 0.2.1 packaging landed; Windows deferred;
 desktop typography now follows GNOME font family/point size/text-scaling;
-latest GUI waves add inventory override → Spoilage Tracker stock parity
+latest wave adds negative stock exposure + CoPOS Bridge top-10 movement preview
+port-back: inventory Qt accepts signed stock inputs, adds **Negative (N)**
+quick filter / `NEGATIVE` status, and the bridge Import tab shows the movement
+top-10 preview card; latest GUI waves add inventory override → Spoilage Tracker stock parity
 (automatic dated-lot reconciliation + background D1 sync), bulk actions,
 expiry dashboard, inline edits, compact dropdown toolbars, shared Settings
 dialog with dark/light/system theme, tuned dark-mode contrast, compact
@@ -19,9 +22,9 @@ and falls back to the Spoilage check prompt only when the local store is
 unavailable/unwritable. New Qt test `test_audit_inventory_override_updates_
 spoilage_store`; integration scenario asserts no extra prompt and matching
 shelf 7/back 2/total 9 spoilage stock after override. Staging tests now
-**379/379** (inventory 193, spoilage 53, copos_sim 39, copos_bridge 40,
+**380/380** (inventory 194, spoilage 53, copos_sim 39, copos_bridge 40,
 shared 50 + integration 4); upstream Tk inventory **179/179**, spoilage
-**60/60**, upstream web **130/130**. Latest inventory change splits the catalog
+**61/61**, upstream web **139/139**. Latest inventory change splits the catalog
 audit toggle into **Audit lost tags** (known items marked seen; amber missing
 tags) and **Audit product catalog** (existing UPCs ignored; new UPCs added
 green), with the **Anomalies** dialog split into **Missing tags** and **New
