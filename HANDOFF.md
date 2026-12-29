@@ -3,7 +3,11 @@
 State as of 2026-12-28 (parity gaps closed; **388 tests green**; port-back and
 monorepo sync landed; Linux `.deb` 0.2.1 packaging landed; Windows deferred;
 desktop typography now follows GNOME font family/point size/text-scaling;
-latest wave adds the Spoilage Tracker **Trash can** (14-day soft-delete
+latest wave adds the **PLU reference prefix cross-check** (`000000800235 → 80023`,
+`000000506670 → 50667`) across Populate from CoPOS and every CoPOS import path
+(desktop/web lookup note **Matched via PLU cross-check (CoPOS PLU N)**, bulk
+import, counts compare, daily movement, Amend CoPOS DB, simulator), with staged
+`copos_populate_qt.py` mirroring the new note; plus the Spoilage Tracker **Trash can** (14-day soft-delete
 restore + automatic purge) and hidden **Thrown away (N)** filter (full
 thrown-away entries hidden by default like Barcode Inventory's Not found
 filter), plus short-dated delivery warnings (red all-CAPS dialog), a
@@ -30,7 +34,7 @@ spoilage_store`; integration scenario asserts no extra prompt and matching
 shelf 7/back 2/total 9 spoilage stock after override. Staging tests now
 **388/388** (inventory 194, spoilage 59, copos_sim 39, copos_bridge 42,
 shared 50 + integration 4); upstream Tk inventory **179/179**, spoilage
-**72/72**, upstream web **147/147**. Latest inventory change splits the catalog
+**72/72**, upstream web **151/151** (PLU reference prefix cross-check tests added). Latest inventory change splits the catalog
 audit toggle into **Audit lost tags** (known items marked seen; amber missing
 tags) and **Audit product catalog** (existing UPCs ignored; new UPCs added
 green), with the **Anomalies** dialog split into **Missing tags** and **New
