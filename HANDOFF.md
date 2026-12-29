@@ -1,6 +1,6 @@
 # Handoff — PySide6 conversion repo
 
-State as of 2026-12-28 (parity gaps closed; **386 tests green**; port-back and
+State as of 2026-12-28 (parity gaps closed; **388 tests green**; port-back and
 monorepo sync landed; Linux `.deb` 0.2.1 packaging landed; Windows deferred;
 desktop typography now follows GNOME font family/point size/text-scaling;
 latest wave adds the Spoilage Tracker **Trash can** (14-day soft-delete
@@ -28,7 +28,7 @@ and falls back to the Spoilage check prompt only when the local store is
 unavailable/unwritable. New Qt test `test_audit_inventory_override_updates_
 spoilage_store`; integration scenario asserts no extra prompt and matching
 shelf 7/back 2/total 9 spoilage stock after override. Staging tests now
-**386/386** (inventory 194, spoilage 59, copos_sim 39, copos_bridge 40,
+**388/388** (inventory 194, spoilage 59, copos_sim 39, copos_bridge 42,
 shared 50 + integration 4); upstream Tk inventory **179/179**, spoilage
 **72/72**, upstream web **147/147**. Latest inventory change splits the catalog
 audit toggle into **Audit lost tags** (known items marked seen; amber missing

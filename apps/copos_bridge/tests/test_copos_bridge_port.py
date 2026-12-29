@@ -801,6 +801,50 @@ class ExportTabTests(BridgeFixture):
 # Import tab
 # ---------------------------------------------------------------------------
 class ImportTabTests(BridgeFixture):
+    def test_movement_import_adds_new_upcs_to_default_and_previews_count(self):
+        app = self.new_app()
+        itab = app.import_tab
+        path = os.path.join(self.tmp, "MOVEMENT-NEW.TXT")
+        base = {
+            "department": "1", "category": "", "brand": "", "vendor": "",
+            "cogs": "", "gross_profit": "", "achieved_margin": "", "applied_margin": "",
+            "date_added": "12/16/2026", "date_last_sold": "12/20/2026",
+            "sold_6mo": "99", "sold_3mo": "", "sold_30d": "", "inactive": "",
+        }
+        ql.fmt.write_table_file(path, ql.fmt.MOVEMENT_COLUMNS, [
+            {**base, "code": "012000161001", "description": "Cheerios", "cost": "9.99", "srp": "99.99"},
+            {**base, "code": "888888888888", "description": "New Register Item", "cost": "1.25", "srp": "2.99"},
+        ])
+        itab.add_import_files([path])
+        itab.apply_new_cb.setChecked(False)
+        plan = itab.preview_import()
+        self.assertIsNotNone(plan)
+        self.assertTrue(itab.movement_default_cb.isChecked())
+        self.assertEqual(plan["movement_default_count"], 1)
+        self.assertEqual([it["upc"] for it in plan["movement_default_items"]],
+                         ["888888888888"])
+        self.assertIn("1 movement new → Default", itab.import_status.text())
+        itab.movement_default_cb.setChecked(False)
+        itab.plan = None
+        off = itab.preview_import()
+        self.assertEqual(off["movement_default_count"], 0)
+        itab.movement_default_cb.setChecked(True)
+        itab.plan = None
+        itab.preview_import()
+        res = itab.apply_import()
+        self.assertEqual(res["default_added"], 1)
+        self.assertEqual(res["default_items"], ["888888888888"])
+        conn = sqlite3.connect(os.path.join(self.bdir, "default.db"))
+        conn.row_factory = sqlite3.Row
+        row = dict(conn.execute(
+            "SELECT title, brand, vendor, srp, cost, quantity_on_hand, lookup_status "
+            "FROM products WHERE upc='888888888888'").fetchone())
+        conn.close()
+        self.assertEqual(row, {
+            "title": "New Register Item", "brand": "", "vendor": "",
+            "srp": 2.99, "cost": 1.25, "quantity_on_hand": 0, "lookup_status": "not_found",
+        })
+
     def test_import_add_remove_and_kind_detection(self):
         app = self.new_app()
         itab = app.import_tab
@@ -1207,6 +1251,92 @@ class ImportTabTests(BridgeFixture):
         app.store_path = os.path.join(self.tmp, "empty-store.db")
         err = itab.apply_counts_import()
         self.assertIn("error", err)
+
+    def test_daily_movement_preview_and_apply_parity(self):
+        app = self.new_app()
+        itab = app.import_tab
+        fixture = os.path.join(str(REPO_ROOT), "fixtures", "pack-daily-movement", "DAILY-MOVEMENT-REPORT.TXT")
+        sp = os.path.join(self.tmp, "spoilage.db")
+        conn = sqlite3.connect(sp)
+        conn.executescript("""
+            CREATE TABLE expirations(id INTEGER PRIMARY KEY AUTOINCREMENT, upc TEXT NOT NULL,
+              expiration_date TEXT NOT NULL, quantity INTEGER NOT NULL DEFAULT 0,
+              source_db TEXT DEFAULT '', recorded_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+              client_key TEXT UNIQUE, location TEXT NOT NULL DEFAULT 'backstock',
+              entry_mode TEXT NOT NULL DEFAULT 'delivery', thrown_away INTEGER NOT NULL DEFAULT 0,
+              note TEXT NOT NULL DEFAULT '');
+            CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE sync_deleted(client_key TEXT PRIMARY KEY, cloud_id INTEGER,
+                                      deleted_at TEXT NOT NULL);
+        """)
+        conn.executemany(
+            """INSERT INTO expirations(upc, expiration_date, quantity, source_db, recorded_at,
+                   updated_at, client_key, location, entry_mode, thrown_away, note)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            [(A_CODE, "2026-12-28", 24, "Chips", "2026-12-26T00:00:00Z",
+              "2026-12-26T00:00:00Z", "qt-lot-a", "shelf", "inventory", 0, ""),
+             (B_CODE, "2027-01-01", 12, "Chips", "2026-12-26T00:00:00Z",
+              "2026-12-26T00:00:00Z", "qt-lot-b", "shelf", "inventory", 0, "")])
+        conn.commit(); conn.close()
+        old_sp = os.environ.get("SPOILAGE_STORE")
+        os.environ["SPOILAGE_STORE"] = sp
+        try:
+            itab.add_import_files([fixture])
+            self.assertIn("daily_movement", itab.file_list.item(0).text())
+            pv = itab.preview_daily_movement()
+            self.assertNotIn("error", pv)
+            self.assertEqual(pv["totals"]["matched"], 2)
+            self.assertEqual(pv["totals"]["not_found"], 3)
+            self.assertEqual(pv["totals"]["default_new"], 3)
+            self.assertTrue(itab.daily_add_default_cb.isChecked())
+            self.assertIn("3 new UPC(s) will be added to Default database", itab.daily_status.text())
+            itab.daily_add_default_cb.setChecked(False)
+            pv_off = itab.preview_daily_movement()
+            self.assertEqual(pv_off["totals"]["default_new"], 0)
+            self.assertEqual(pv_off["default_new_items"], [])
+            itab.daily_add_default_cb.setChecked(True)
+            pv = itab.preview_daily_movement()
+            self.assertEqual(pv["totals"]["default_new"], 3)
+            self.assertEqual(pv["totals"]["stock_sales_units"], 4)
+            self.assertEqual(pv["totals"]["stock_spoiled_units"], 3)
+            self.assertTrue(itab.daily_apply_btn.isEnabled())
+            self.assertIn("Daily movement 2026-12-26", itab.daily_status.text())
+            self.assertFalse(itab.movement_top_card.isHidden())
+            self.assertGreater(itab.movement_top_model.rowCount(), 0)
+            self.assertIn("top 10 products", itab.movement_top_label.text().lower())
+            res = itab.apply_daily_movement_import(confirm=True)
+            self.assertNotIn("error", res)
+            self.assertEqual(res["updated"], 2)
+            self.assertEqual(res["default_added"], 3)
+            self.assertTrue(os.path.isdir(res["backup_dir"]))
+            conn = sqlite3.connect(os.path.join(self.bdir, "default.db"))
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM products").fetchone()[0], 3)
+            conn.close()
+            conn = sqlite3.connect(os.path.join(self.bdir, "chips.db"))
+            conn.row_factory = sqlite3.Row
+            a_row = dict(conn.execute("SELECT * FROM products WHERE upc=?", (A_CODE,)).fetchone())
+            b_row = dict(conn.execute("SELECT * FROM products WHERE upc=?", (B_CODE,)).fetchone())
+            conn.close()
+            self.assertEqual((a_row["quantity_on_hand"], a_row["shelf_stock"], a_row["back_stock"]),
+                             (20, 20, 0))
+            self.assertEqual((b_row["quantity_on_hand"], b_row["shelf_stock"], b_row["back_stock"]),
+                             (9, 9, 0))
+            conn = sqlite3.connect(sp); conn.row_factory = sqlite3.Row
+            marker = conn.execute(
+                "SELECT quantity, thrown_away, entry_mode FROM expirations "
+                "WHERE upc=? AND entry_mode='spoilage'", (A_CODE,)).fetchone()
+            self.assertIsNotNone(marker)
+            self.assertEqual((marker["quantity"], marker["thrown_away"]), (1, 1))
+            conn.close()
+            ledger = ql.bk.BackupLedger(self.bdir)
+            self.assertIn("import-daily-movement", [r.get("kind") for r in ledger.records()])
+            self.assertIsNone(itab.daily_preview)
+            self.assertFalse(itab.daily_apply_btn.isEnabled())
+        finally:
+            if old_sp is None:
+                os.environ.pop("SPOILAGE_STORE", None)
+            else:
+                os.environ["SPOILAGE_STORE"] = old_sp
 
     def test_import_preview_guards_bad_and_unknown_files(self):
         app = self.new_app()
