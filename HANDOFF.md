@@ -31,9 +31,7 @@ increase, placeholder lots dated `9999-12-31` only for untracked overrides)
 and falls back to the Spoilage check prompt only when the local store is
 unavailable/unwritable. New Qt test `test_audit_inventory_override_updates_
 spoilage_store`; integration scenario asserts no extra prompt and matching
-shelf 7/back 2/total 9 spoilage stock after override. Staging tests now
-**388/388** (inventory 194, spoilage 59, copos_sim 39, copos_bridge 42,
-shared 50 + integration 4); upstream Tk inventory **179/179**, spoilage
+shelf 7/back 2/total 9 spoilage stock after override. Staging tests: inventory **194/194** after the 2026-12-28 +1/−1 Qty parity port (full suite previously 388/388); upstream Tk inventory **179/179**, spoilage
 **72/72**, upstream web **151/151** (PLU reference prefix cross-check tests added). Latest inventory change splits the catalog
 audit toggle into **Audit lost tags** (known items marked seen; amber missing
 tags) and **Audit product catalog** (existing UPCs ignored; new UPCs added

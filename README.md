@@ -9,6 +9,10 @@ monorepos (2026-12-24). Staging remains the reference/regression baseline.
 > Repo: `github.com/Punkmaxxx/pyside6-conversion` (public). License:
 > AGPL-3.0-or-later.
 
+## Local↔web parity wave (2026-12-28 — latest)
+
+- Staging `apps/inventory/app.py` mirrors upstream desktop Product ▾ **+1 Qty / −1 Qty** actions; staging inventory tests **194/194**. Web parity changes live in upstream `spoilage-tracker/web`.
+
 ## Current status (verified December 24, 2026)
 
 | App | Port | Upstream data layer (read-only) | Tests |
