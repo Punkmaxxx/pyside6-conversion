@@ -9,7 +9,11 @@ monorepos (2026-12-24). Staging remains the reference/regression baseline.
 > Repo: `github.com/Punkmaxxx/pyside6-conversion` (public). License:
 > AGPL-3.0-or-later.
 
-## Shared UserEditor permission toggles (2026-12-30 — latest)
+## Override cloud sync staging parity (2026-12-30 — latest)
+
+- Staging `apps/inventory/cloud_ui.py` mirrors the upstream Sync Data **Override cloud with local (push deletes & moves)** mode (confirmation + `override_cloud_catalog` dispatch); staging inventory Qt tests **53/53** (new sync override test; upstream Qt **199/199**, Tk **184/184**, web **168/168**). Upstream `cloud_sync.py`/`cloud_agent.py` changes are consumed read-only as usual.
+
+## Shared UserEditor permission toggles (2026-12-30)
 
 - `suiteqt/workflow_ui.py` UserEditor now shows the full grouped per-user permission catalog (27 toggles from `workflow_client.PERMISSION_CATALOG`), role-default presets for Admin/Manager/Staff/Read-only, reset-to-role-defaults on role change (+ button), and submits `permissions` overrides in create/update payloads. Synced into barcode-inventory, spoilage-tracker, copos-bridge, copos-sim. Tested by barcode-inventory `suiteqt` **55/55** and app Qt suites (barcode inventory **198/198**, spoilage **59/59**, bridge **42/42**, sim **39/39**).
 
