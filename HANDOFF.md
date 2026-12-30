@@ -125,6 +125,10 @@ indicator hidden; literal `▾` stripped by `menu_button()`); tests suiteqt
 - Docs: `README.md`, `docs/PORTING.md` (merge-back/packaging plan),
   `docs/PARITY.md` (matrix + gaps), `docs/GUI_FEATURE_IDEAS.md`.
 
+## Shared UserEditor permission toggles (2026-12-30 — latest)
+
+- `suiteqt/workflow_ui.py` UserEditor now shows the full grouped per-user permission catalog (27 toggles from `workflow_client.PERMISSION_CATALOG`), role-default presets for Admin/Manager/Staff/Read-only, reset-to-role-defaults on role change (+ button), and submits `permissions` overrides in create/update payloads. Synced into barcode-inventory, spoilage-tracker, copos-bridge, copos-sim. Tested by barcode-inventory `suiteqt` **55/55** and app Qt suites (barcode inventory **198/198**, spoilage **59/59**, bridge **42/42**, sim **39/39**).
+
 ## Port-back landed (2026-12-24)
 
 - Sticky/seam + Spoilage UX fixes: `barcode-inventory` `0e3e7b5`,

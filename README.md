@@ -9,7 +9,11 @@ monorepos (2026-12-24). Staging remains the reference/regression baseline.
 > Repo: `github.com/Punkmaxxx/pyside6-conversion` (public). License:
 > AGPL-3.0-or-later.
 
-## Local↔web parity wave (2026-12-28 — latest)
+## Shared UserEditor permission toggles (2026-12-30 — latest)
+
+- `suiteqt/workflow_ui.py` UserEditor now shows the full grouped per-user permission catalog (27 toggles from `workflow_client.PERMISSION_CATALOG`), role-default presets for Admin/Manager/Staff/Read-only, reset-to-role-defaults on role change (+ button), and submits `permissions` overrides in create/update payloads. Synced into barcode-inventory, spoilage-tracker, copos-bridge, copos-sim. Tested by barcode-inventory `suiteqt` **55/55** and app Qt suites (barcode inventory **198/198**, spoilage **59/59**, bridge **42/42**, sim **39/39**).
+
+## Local↔web parity wave (2026-12-28)
 
 - Staging `apps/inventory/app.py` mirrors upstream desktop Product ▾ **+1 Qty / −1 Qty** actions; staging inventory tests **194/194**. Web parity changes live in upstream `spoilage-tracker/web`.
 
