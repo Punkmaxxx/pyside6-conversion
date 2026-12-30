@@ -35,8 +35,8 @@ from suiteqt.tableview import (
 from suiteqt.preferences import Preferences, SettingsDialog
 from suiteqt.theme import apply_theme
 from suiteqt.widgets import InlineEditDelegate, StatusPillDelegate
-from inventory_qt.app import InventoryMainWindow
-from inventory_qt.models import STATUS_PILL_COLORS, status_display, table_columns
+from app import InventoryMainWindow
+from models import STATUS_PILL_COLORS, status_display, table_columns
 
 APP = QApplication.instance() or QApplication([])
 apply_theme(APP)
@@ -705,7 +705,7 @@ class InventoryNewWaveTests(unittest.TestCase):
     def test_dark_mode_row_tints_and_pills_swap_live(self):
         from PySide6.QtGui import QColor
         from suiteqt.theme import apply_theme
-        from inventory_qt.models import (
+        from models import (
             NOT_FOUND_BG, STATUS_PILL_COLORS, TAG_COLORS,
         )
         w = self.win

@@ -1,6 +1,7 @@
 # Handoff — PySide6 conversion repo
 
-- **2026-12-30 override cloud sync staging parity:** `apps/inventory/cloud_ui.py` mirrors upstream Sync Data override mode (confirmation + `override_cloud_catalog` dispatch) and `tests/test_inventory_port.py` covers it (staging inventory Qt **53/53**); upstream ships `cloud_sync.override_cloud_catalog` + `POST /api/sync/inventory/override`, move/delete outbox fixes (barcode Tk 184/184, Qt 199/199, web 168/168; Worker `9346c6f7-9e51-4dd9-8c2d-8ede5f01fe31`).
+- **2026-12-30 audit:** staging inventory UI tests fixed to import flat staging `app`/`models` instead of accidentally importing upstream `inventory_qt` via `sys.path`; full staging suite **389/389** offscreen (inventory 195/195, spoilage 59/59, bridge 42/42, sim 39/39, framework/workflow/integration 54/54). Latest upstream quick-add handoff and alphabetical dropdown work remain in upstream/monorepos; staging remains the port-back reference baseline.
+- **2026-12-30 override cloud sync staging parity:** `apps/inventory/cloud_ui.py` mirrors upstream Sync Data override mode (confirmation + `override_cloud_catalog` dispatch) and `tests/test_inventory_port.py` covers it (staging inventory **195/195**); upstream ships `cloud_sync.override_cloud_catalog` + `POST /api/sync/inventory/override`, move/delete outbox fixes (barcode Tk 185/185, Qt 199/199, web 168/168; Worker `9346c6f7-9e51-4dd9-8c2d-8ede5f01fe31`).
 
 State as of 2026-12-28 (parity gaps closed; **388 tests green**; port-back and
 monorepo sync landed; Linux `.deb` 0.2.1 packaging landed; Windows deferred;

@@ -3322,7 +3322,7 @@ class TestLiveMode(QtInventoryCase):
 
 class TestNegativeStockFilter(QtInventoryCase):
     def test_negative_stock_status_filter_and_scan_from_negative(self):
-        from inventory_qt.models import status_display
+        from models import status_display
         w = self.make_window()
         self.seed_found(w, UPC_A, "Over-sold Snack", qty=2)
         self.seed_found(w, UPC_B, "Normal Snack", qty=4)

@@ -11,7 +11,7 @@ monorepos (2026-12-24). Staging remains the reference/regression baseline.
 
 ## Override cloud sync staging parity (2026-12-30 — latest)
 
-- Staging `apps/inventory/cloud_ui.py` mirrors the upstream Sync Data **Override cloud with local (push deletes & moves)** mode (confirmation + `override_cloud_catalog` dispatch); staging inventory Qt tests **53/53** (new sync override test; upstream Qt **199/199**, Tk **184/184**, web **168/168**). Upstream `cloud_sync.py`/`cloud_agent.py` changes are consumed read-only as usual.
+- Staging `apps/inventory/cloud_ui.py` mirrors the upstream Sync Data **Override cloud with local (push deletes & moves)** mode (confirmation + `override_cloud_catalog` dispatch); staging inventory tests **195/195** (new sync override test; upstream Qt **199/199**, Tk **185/185**, web **168/168**). Upstream `cloud_sync.py`/`cloud_agent.py` changes are consumed read-only as usual; staging inventory UI tests now import the flat staging `app`/`models` rather than resolving the upstream `inventory_qt` package.
 
 ## Shared UserEditor permission toggles (2026-12-30)
 
@@ -26,12 +26,12 @@ monorepos (2026-12-24). Staging remains the reference/regression baseline.
 | App | Port | Upstream data layer (read-only) | Tests |
 |---|---|---|---|
 | Spoilage Tracker | `apps/spoilage/` | `../spoilage-tracker` (`spoilage_db`, `inventory_parity`, `spoilage_mail`, `spoilage_sync`, `workflow_client`) | **59/59** |
-| Barcode Inventory scanner | `apps/inventory/` | `../barcode-inventory` (`inventory_db`, `data_quality`, `spoilage_bridge`, `workflow_client`, `cloud_sync`, `cloud_agent`) | **194/194** |
+| Barcode Inventory scanner | `apps/inventory/` | `../barcode-inventory` (`inventory_db`, `data_quality`, `spoilage_bridge`, `workflow_client`, `cloud_sync`, `cloud_agent`) | **195/195** |
 | CoPOS terminal simulator | `apps/copos_sim/` | `../copos-sim` (`copos_sim_db`, `copos_sources`) | **39/39** |
 | CoPOS file bridge | `apps/copos_bridge/` | `../copos-bridge` (`translator`, `normalize`, `copos_formats`, `store`, `backups`, optional `copos_amend`) | **42/42** |
 | Shared framework + workflow UI | `suiteqt/` → `tests/` | — | **50/50** (36 framework + 14 workflow UI) |
 | Cross-app integration | `tests/test_integration.py` | all four ports chained end-to-end | **4/4** |
-| **Total** | | | **388/388 passing** |
+| **Total** | | | **389/389 passing** |
 
 Every suite runs headless (`QT_QPA_PLATFORM=offscreen`) against synthetic temp
 SQLite fixtures — no real store data, no network calls, no secrets. The
